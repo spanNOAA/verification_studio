@@ -56,10 +56,33 @@ func (c *Client) Log(format string, args ...any) {
 	}
 }
 
+// sleepContext pauses for d or returns early with ctx.Err() if the context is canceled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// isCanceled returns true if the error or context indicates cancellation.
+func isCanceled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled))
+}
+
 // OpenMATSPage navigates to a MATS page and verifies the UI initializes cleanly.
 // It fails fast if the page returns HTTP 404, hangs, or encounters a Cloudflare challenge.
 func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 	if err := chromedp.Do(ctx, chromedp.Navigate(pageURL)); err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "deadline exceeded") {
 			return fmt.Errorf("%w: failed to navigate to %s: %v", ErrRateLimited, pageURL, err)
 		}
@@ -85,7 +108,10 @@ func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w: page navigation or control loading canceled: %v", ErrRateLimited, ctx.Err())
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return context.Canceled
+			}
+			return fmt.Errorf("%w: page navigation or control loading timed out: %v", ErrRateLimited, ctx.Err())
 		default:
 		}
 
@@ -99,17 +125,24 @@ func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 			case "cloudflare":
 				return ErrRateLimited
 			}
+		} else if isCanceled(ctx, err) {
+			return context.Canceled
 		}
 
 		if time.Since(start) > 25*time.Second {
 			return fmt.Errorf("%w: timed out waiting for MATS page controls to initialize", ErrRateLimited)
 		}
-		time.Sleep(250 * time.Millisecond)
+		if err := sleepContext(ctx, 250*time.Millisecond); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return context.Canceled
+			}
+			return fmt.Errorf("%w: page wait interrupted: %v", ErrRateLimited, err)
+		}
 	}
 }
 
 func isRateLimited(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, ErrRateLimited) {
@@ -131,6 +164,9 @@ func isRateLimited(err error) bool {
 // CooldownAndRestart gracefully terminates the active browser session, sleeps for the specified duration
 // while emitting real-time countdown notifications, and re-allocates a fresh browser session.
 func (c *Client) CooldownAndRestart(ctx context.Context, duration time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.consecutiveCooldowns >= 4 {
 		c.mu.Unlock()
@@ -162,18 +198,31 @@ func (c *Client) CooldownAndRestart(ctx context.Context, duration time.Duration)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.Log("  [COOLDOWN] [OK] Cooldown completed. Re-initializing fresh browser session...\n\n")
 	return c.session.Restart(ctx)
 }
 
 // RetryFetch executes a fetch action with automatic retry and backoff on transient network or timeout failures.
-func (c *Client) RetryFetch(tag string, maxAttempts int, backoff time.Duration, fn func() error) error {
+// User cancellation (context.Canceled) aborts immediately without retrying or cooling down.
+func (c *Client) RetryFetch(ctx context.Context, tag string, maxAttempts int, backoff time.Duration, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = fn()
 		if err == nil {
 			c.ResetCooldowns()
 			return nil
+		}
+		if isCanceled(ctx, err) {
+			return context.Canceled
 		}
 		if errors.Is(err, ErrPageNotFound) {
 			// Permanent 404, no need to retry
@@ -182,22 +231,85 @@ func (c *Client) RetryFetch(tag string, maxAttempts int, backoff time.Duration, 
 		if attempt < maxAttempts {
 			if isRateLimited(err) {
 				c.Log("  [RATE LIMIT] %s hit traffic throttling / timeout (%v). Entering 3-minute cooldown...\n", tag, err)
-				if cdErr := c.CooldownAndRestart(context.Background(), 3*time.Minute); cdErr != nil {
+				if cdErr := c.CooldownAndRestart(ctx, 3*time.Minute); cdErr != nil {
+					if isCanceled(ctx, cdErr) {
+						return context.Canceled
+					}
 					c.Log("  [COOLDOWN ERROR] Failed to restart browser: %v\n", cdErr)
 				}
 			} else {
 				c.Log("  [RETRY] %s encountered error (%v). Retrying in %v (attempt %d/%d)...\n", tag, err, backoff, attempt, maxAttempts)
-				time.Sleep(backoff)
+				if sleepErr := sleepContext(ctx, backoff); sleepErr != nil {
+					return sleepErr
+				}
 			}
 		}
 	}
 	return err
 }
 
+// fetchWithGuard executes a retryable plot fetch with pre-check cancellation and uniform warning handling.
+func (c *Client) fetchWithGuard(ctx context.Context, fn, outPath, warnPrefix string, fetchFn func() error) error {
+	if err := sleepContext(ctx, 300*time.Millisecond); err != nil {
+		return err
+	}
+	err := c.RetryFetch(ctx, fn, 2, 2*time.Second, fetchFn)
+	if err == nil {
+		return nil
+	}
+	_ = os.Remove(outPath)
+	if isCanceled(ctx, err) {
+		return context.Canceled
+	}
+	c.Log("  [%s] Failed to fetch %s: %v. Slot left empty.\n", warnPrefix, fn, err)
+	return nil
+}
+
+// plotAndExportStyledChart triggers MATS plotting, waits for the Plotly canvas, and exports the PNG.
+func (c *Client) plotAndExportStyledChart(tabCtx context.Context, outPath string, colorMap map[string]string, models []Model, width, height int) error {
+	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
+		if isCanceled(tabCtx, err) {
+			return context.Canceled
+		}
+		return fmt.Errorf("failed to click plotMatched: %w", err)
+	}
+
+	waitPlotScript := `(() => {
+		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
+		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
+		return Boolean(gd && gd.data && gd.data.length > 0);
+	})()`
+
+	start := time.Now()
+	rendered := false
+	for time.Since(start) < 20*time.Second {
+		ready, err := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
+		if err != nil && isCanceled(tabCtx, err) {
+			return context.Canceled
+		}
+		if ready {
+			rendered = true
+			break
+		}
+		if err := sleepContext(tabCtx, 500*time.Millisecond); err != nil {
+			return err
+		}
+	}
+
+	if !rendered {
+		return fmt.Errorf("timed out waiting for Plotly canvas to render")
+	}
+
+	if err := sleepContext(tabCtx, 1500*time.Millisecond); err != nil {
+		return err
+	}
+	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, width, height)
+}
+
 // CheckAvailableModels navigates to a MATS page and verifies which models exist in the data-source dropdown.
 func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, models []Model, opts ...CheckOptions) ([]Model, error) {
 	var valid []Model
-	err := c.RetryFetch(pageURL+" precheck", 2, 2*time.Second, func() error {
+	err := c.RetryFetch(ctx, pageURL+" precheck", 2, 2*time.Second, func() error {
 		tabCtx, cancel := c.session.NewTab(45 * time.Second)
 		defer cancel()
 
@@ -205,7 +317,9 @@ func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, model
 			return err
 		}
 
-		time.Sleep(1500 * time.Millisecond)
+		if err := sleepContext(tabCtx, 1500*time.Millisecond); err != nil {
+			return err
+		}
 
 		var opt CheckOptions
 		if len(opts) > 0 {
@@ -218,7 +332,9 @@ func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, model
 					matsParamUtils.setInputValueForParamAndTriggerChange('database', '%s');
 				}
 			})()`, opt.Database)))
-			time.Sleep(1000 * time.Millisecond)
+			if err := sleepContext(tabCtx, 1000*time.Millisecond); err != nil {
+				return err
+			}
 		}
 
 		if opt.Variable != "" {
@@ -227,7 +343,9 @@ func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, model
 					matsParamUtils.setInputValueForParamAndTriggerChange('variable', '%s');
 				}
 			})()`, opt.Variable)))
-			time.Sleep(1000 * time.Millisecond)
+			if err := sleepContext(tabCtx, 1000*time.Millisecond); err != nil {
+				return err
+			}
 		}
 
 		script := `(() => {
@@ -414,10 +532,15 @@ func (c *Client) ExportStyledChart(ctx context.Context, outPath string, colorMap
 
 	_, err := chromedp.Run(ctx, chromedp.Evaluate[bool](restyleScript))
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		return fmt.Errorf("failed to restyle Plotly chart: %w", err)
 	}
 
-	time.Sleep(800 * time.Millisecond)
+	if err := sleepContext(ctx, 800*time.Millisecond); err != nil {
+		return err
+	}
 
 	exportScript := fmt.Sprintf(`(async () => {
 		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
@@ -434,6 +557,9 @@ func (c *Client) ExportStyledChart(ctx context.Context, outPath string, colorMap
 
 	imgData, err := chromedp.Run(ctx, chromedp.Evaluate[string](exportScript, chromedp.EvalAwaitPromise))
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		return fmt.Errorf("failed to export Plotly canvas: %w", err)
 	}
 

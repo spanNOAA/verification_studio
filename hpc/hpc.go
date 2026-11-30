@@ -1,6 +1,7 @@
 package hpc
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -12,6 +13,24 @@ import (
 
 	"verification_studio/mats"
 )
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // ValidClusters lists all recognized NOAA & partner HPC clusters.
 var ValidClusters = map[string]bool{
@@ -107,7 +126,14 @@ func IsOnline(cluster string) bool {
 
 // EnsureConnection checks if target cluster is online. If offline, attempts headless background connection
 // first (leveraging active SSH ControlMaster). If interactive authentication is required, launches a terminal.
-func EnsureConnection(cluster string, models []mats.Model, logger ...func(string)) bool {
+func EnsureConnection(ctx context.Context, cluster string, models []mats.Model, logger ...func(string)) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+
 	var logMsg func(string)
 	if len(logger) > 0 && logger[0] != nil {
 		logMsg = logger[0]
@@ -131,6 +157,9 @@ func EnsureConnection(cluster string, models []mats.Model, logger ...func(string
 
 	// Pre-flight self-healing: detect dynamic tunnel port, clear conflicting processes/keys, and prune stale sockets
 	PreflightSelfHeal(target, logMsg)
+	if ctx.Err() != nil {
+		return false
+	}
 
 	suggestedUser := findSuggestedUser(target, models)
 
@@ -148,8 +177,13 @@ func EnsureConnection(cluster string, models []mats.Model, logger ...func(string
 				logMsg(fmt.Sprintf("  [HPC] >>> Successfully connected to %s via active session!\n", target))
 				return true
 			}
-			time.Sleep(300 * time.Millisecond)
+			if err := sleepContext(ctx, 300*time.Millisecond); err != nil {
+				return false
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 
 	// Step 2: Headless connection did not succeed (interactive PIN/YubiKey needed)
@@ -169,7 +203,10 @@ func EnsureConnection(cluster string, models []mats.Model, logger ...func(string
 			logMsg(fmt.Sprintf("  [HPC] >>> Prompt detected! Successfully connected to %s.\n", target))
 			return true
 		}
-		time.Sleep(500 * time.Millisecond)
+		if err := sleepContext(ctx, 500*time.Millisecond); err != nil {
+			logMsg(fmt.Sprintf("  [HPC] Connection wait canceled for '%s'.\n", target))
+			return false
+		}
 	}
 
 	logMsg(fmt.Sprintf("  [HPC ERROR] Authentication for cluster '%s' timed out after 240s.\n", target))
@@ -219,6 +256,7 @@ func AllRadarImagesCached(models []mats.Model, crefDir string, cases []RadarCase
 
 // DownloadRadarImages checks evaluated models for remote HPC or local paths and downloads cref images.
 func DownloadRadarImages(
+	ctx context.Context,
 	models []mats.Model,
 	crefDir string,
 	cases []RadarCase,
@@ -226,6 +264,13 @@ func DownloadRadarImages(
 	onProgress func(percent int, msg string),
 	logger ...func(string),
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	var logMsg func(string)
 	if len(logger) > 0 && logger[0] != nil {
 		logMsg = logger[0]
@@ -263,6 +308,9 @@ func DownloadRadarImages(
 	clusterAttempted := make(map[string]bool)
 
 	for _, m := range modelsWithPath {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		basePath := m.Path
 		shortName := m.Name
 		cluster := NormalizeCluster(m.Cluster, basePath)
@@ -301,7 +349,18 @@ func DownloadRadarImages(
 					continue
 				}
 				clusterAttempted[cluster] = true
-				if !EnsureConnection(cluster, models, logMsg) || !IsOnline(cluster) {
+				if !EnsureConnection(ctx, cluster, models, logMsg) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					logMsg(fmt.Sprintf("  [HPC NOTICE] Cluster '%s' is offline. Skipping remote radar retrieval for [%s].\n", cluster, shortName))
+					currentItem += len(needed)
+					if onProgress != nil {
+						onProgress(int(100*float64(currentItem)/float64(totalItems)), fmt.Sprintf("Cluster %s offline", cluster))
+					}
+					continue
+				}
+				if !IsOnline(cluster) {
 					logMsg(fmt.Sprintf("  [HPC NOTICE] Cluster '%s' is offline. Skipping remote radar retrieval for [%s].\n", cluster, shortName))
 					currentItem += len(needed)
 					if onProgress != nil {
@@ -314,6 +373,9 @@ func DownloadRadarImages(
 		}
 
 		for _, c := range needed {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			currentItem++
 			fhrStr := fmt.Sprintf("%03d", c.Fhr)
 			fhrDir := fmt.Sprintf("%s%s%02d", c.Date, c.Cycle, c.Fhr)
@@ -348,7 +410,13 @@ func DownloadRadarImages(
 			if isRemote {
 				downloaded := false
 				for _, cand := range candidates {
-					code, out, err := ClientSend(cluster, OpDownload, cand)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					code, out, err := ClientSendContext(ctx, cluster, OpDownload, cand)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					if err == nil && code == 0 && out != "" {
 						rawBytes, bErr := base64.StdEncoding.DecodeString(strings.TrimSpace(out))
 						if bErr == nil && len(rawBytes) > 1000 {

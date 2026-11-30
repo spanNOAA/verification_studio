@@ -1,9 +1,11 @@
 package mats
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestIsRateLimited(t *testing.T) {
@@ -75,6 +77,16 @@ func TestIsRateLimited(t *testing.T) {
 			err:      errors.New("dial tcp: connection refused"),
 			expected: true,
 		},
+		{
+			name:     "Explicit context canceled",
+			err:      context.Canceled,
+			expected: false,
+		},
+		{
+			name:     "Wrapped context canceled with ErrRateLimited",
+			err:      fmt.Errorf("%w: %w", ErrRateLimited, context.Canceled),
+			expected: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -122,5 +134,48 @@ func TestBuildConfigsEmptyLeads(t *testing.T) {
 	uaConfigs := BuildUAProfileConfigs([]string{})
 	if len(uaConfigs) != 0 {
 		t.Errorf("Expected 0 configs for empty UA leads, got %d", len(uaConfigs))
+	}
+}
+
+func TestRetryFetchAbortsImmediatelyOnCancel(t *testing.T) {
+	c := NewClient(nil)
+	c.SetLogger(func(string) {})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	attempts := 0
+
+	start := time.Now()
+	err := c.RetryFetch(ctx, "cancel-test", 5, 10*time.Second, func() error {
+		attempts++
+		cancel()
+		return fmt.Errorf("%w: canceled during wait", ErrRateLimited)
+	})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected exactly 1 attempt before immediate abort, got %d", attempts)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("RetryFetch took too long (%v) instead of aborting immediately", elapsed)
+	}
+}
+
+func TestCooldownAndRestartCanceled(t *testing.T) {
+	c := NewClient(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err := c.CooldownAndRestart(ctx, 3*time.Minute)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("CooldownAndRestart took too long (%v) on canceled context", elapsed)
 	}
 }

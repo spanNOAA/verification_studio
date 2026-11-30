@@ -1,6 +1,7 @@
 package hpc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,18 @@ import (
 
 // ClientSend sends a structured JSON request to the cluster daemon over its protected Unix socket.
 func ClientSend(cluster string, op ReadOnlyOp, path string) (int, string, error) {
+	return ClientSendContext(context.Background(), cluster, op, path)
+}
+
+// ClientSendContext sends a structured JSON request with context cancellation support.
+func ClientSendContext(ctx context.Context, cluster string, op ReadOnlyOp, path string) (int, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 1, "", err
+	}
+
 	clusterKey := strings.ToLower(strings.TrimSpace(cluster))
 	if canon, ok := ClusterAliases[clusterKey]; ok {
 		clusterKey = canon
@@ -31,11 +44,20 @@ func ClientSend(cluster string, op ReadOnlyOp, path string) (int, string, error)
 		timeout = 3 * time.Second
 	}
 
-	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 1, "", ctx.Err()
+		}
 		return 1, "", fmt.Errorf("failed to connect to daemon socket: %w", err)
 	}
 	defer conn.Close()
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopWatch()
 
 	req := Request{
 		Op:       op,
@@ -51,6 +73,9 @@ func ClientSend(cluster string, op ReadOnlyOp, path string) (int, string, error)
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := conn.Write(payload); err != nil {
+		if ctx.Err() != nil {
+			return 1, "", ctx.Err()
+		}
 		return 1, "", fmt.Errorf("failed to send request to daemon: %w", err)
 	}
 
@@ -59,6 +84,9 @@ func ClientSend(cluster string, op ReadOnlyOp, path string) (int, string, error)
 	totalRead := 0
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return 1, "", err
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		n, rErr := conn.Read(readBuf)
 		if n > 0 {
@@ -69,6 +97,9 @@ func ClientSend(cluster string, op ReadOnlyOp, path string) (int, string, error)
 			responseBuilder.Write(readBuf[:n])
 		}
 		if rErr != nil {
+			if ctx.Err() != nil {
+				return 1, "", ctx.Err()
+			}
 			break
 		}
 	}

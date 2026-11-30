@@ -286,7 +286,7 @@ func main() {
 				})
 			}
 			sendOutput("\n>>> [HPC DIAGNOSTICS] Testing connection & auto-healing for [%s]...\n", cluster)
-			online := hpc.EnsureConnection(cluster, nil, func(s string) {
+			online := hpc.EnsureConnection(context.Background(), cluster, nil, func(s string) {
 				sendOutput("%s", s)
 			})
 			if online {

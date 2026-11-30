@@ -3,7 +3,6 @@ package mats
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -86,6 +85,9 @@ func (c *Client) FetchUpperAirTimeSeries(
 
 	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		c.Log("  [UPPER AIR TS WARNING] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
 	}
@@ -114,6 +116,9 @@ func (c *Client) FetchUpperAirTimeSeries(
 		}
 
 		for _, cfg := range configs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			currentStep++
 			fn := fmt.Sprintf("ua_ts_%sh_%s_%s%s.png", cfg.Fhr, cfg.StatTag, cfg.VarTag, regTag)
 			outPath := filepath.Join(outDir, fn)
@@ -127,12 +132,10 @@ func (c *Client) FetchUpperAirTimeSeries(
 				continue
 			}
 
-			time.Sleep(300 * time.Millisecond)
-			if err := c.RetryFetch(fn, 2, 2*time.Second, func() error {
+			if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR TS WARNING", func() error {
 				return c.fetchSingleUpperAirTimeSeries(validModels, uaDates, colorMap, regLabel, cfg, outPath)
 			}); err != nil {
-				c.Log("  [UPPER AIR TS WARNING] Failed to fetch Upper Air TS (%s): %v. Slot left empty.\n", fn, err)
-				_ = os.Remove(outPath)
+				return err
 			}
 		}
 	}
@@ -184,31 +187,5 @@ func (c *Client) fetchSingleUpperAirTimeSeries(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
 }

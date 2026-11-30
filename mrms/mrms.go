@@ -3,6 +3,7 @@ package mrms
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,24 @@ import (
 	"verification_studio/browser"
 	"verification_studio/hpc"
 )
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // Client fetches observation maps from NOAA NSSL MRMS Product Viewer.
 type Client struct {
@@ -44,11 +63,18 @@ func (c *Client) Log(format string, args ...any) {
 
 // FetchRadarImages retrieves observed composite reflectivity maps with dBZ legends for the cases.
 func (c *Client) FetchRadarImages(
+	ctx context.Context,
 	cases []hpc.RadarCase,
 	crefDir string,
 	forceFetch bool,
 	onProgress func(percent int, msg string),
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(cases) == 0 {
 		if onProgress != nil {
 			onProgress(100, "Done")
@@ -87,6 +113,9 @@ func (c *Client) FetchRadarImages(
 	}
 
 	for _, cs := range needed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		currentIdx++
 		mrmsFn := fmt.Sprintf("mrms_%s_%sz_f%02d.png", cs.Date, cs.Cycle, cs.Fhr)
 		targetPath := filepath.Join(crefDir, mrmsFn)
@@ -95,7 +124,10 @@ func (c *Client) FetchRadarImages(
 			onProgress(int(100*float64(currentIdx)/float64(totalCases)), fmt.Sprintf("Fetching %s", mrmsFn))
 		}
 
-		if err := c.fetchSingleMRMS(cs, targetPath); err != nil {
+		if err := c.fetchSingleMRMS(ctx, cs, targetPath); err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return context.Canceled
+			}
 			c.Log("    [MRMS ERROR] Failed fetching MRMS %s: %v\n", mrmsFn, err)
 		}
 	}
@@ -123,26 +155,34 @@ type rectBox struct {
 	Height float64 `json:"height"`
 }
 
-func (c *Client) fetchSingleMRMS(cs hpc.RadarCase, targetPath string) error {
+func (c *Client) fetchSingleMRMS(ctx context.Context, cs hpc.RadarCase, targetPath string) error {
 	mrmsFn := filepath.Base(targetPath)
 	var lastErr error
 	for attempt := 1; attempt <= maxMRMSAttempts; attempt++ {
-		err := c.tryFetchSingleMRMS(cs, targetPath, attempt, maxMRMSAttempts)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := c.tryFetchSingleMRMS(ctx, cs, targetPath, attempt, maxMRMSAttempts)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return context.Canceled
 		}
 		lastErr = err
 		if attempt < maxMRMSAttempts {
 			delay := mrmsRetryDelays[attempt-1]
 			c.Log("    [MRMS RETRY %d/%d] Attempt %d failed for %s: %v. Retrying in %v...\n",
 				attempt, maxMRMSAttempts-1, attempt, mrmsFn, err, delay)
-			time.Sleep(delay)
+			if sErr := sleepContext(ctx, delay); sErr != nil {
+				return sErr
+			}
 		}
 	}
 	return fmt.Errorf("failed after %d attempts: %w", maxMRMSAttempts, lastErr)
 }
 
-func (c *Client) tryFetchSingleMRMS(cs hpc.RadarCase, targetPath string, attempt, maxAttempts int) error {
+func (c *Client) tryFetchSingleMRMS(ctx context.Context, cs hpc.RadarCase, targetPath string, attempt, maxAttempts int) error {
 	tabCtx, cancel := c.session.NewTab(mrmsTabTimeout)
 	defer cancel()
 
@@ -176,10 +216,15 @@ func (c *Client) tryFetchSingleMRMS(cs hpc.RadarCase, targetPath string, attempt
 		chromedp.Navigate(url),
 		chromedp.WaitVisible("#base_map"),
 	); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return context.Canceled
+		}
 		return fmt.Errorf("failed to load MRMS page: %w", err)
 	}
 
-	time.Sleep(2500 * time.Millisecond)
+	if err := sleepContext(tabCtx, 2500*time.Millisecond); err != nil {
+		return err
+	}
 
 	boxScript := `(() => {
 		const baseMap = document.getElementById('base_map');

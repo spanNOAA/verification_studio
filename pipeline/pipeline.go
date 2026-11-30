@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -348,15 +349,45 @@ func Run(ctx context.Context, req Request, logFn func(string)) error {
 	stageIdx := 0
 
 	if !req.SkipFetch {
-		isolateBrowser := func(stageName string) {
+		checkCanceled := func(err error) bool {
+			return errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		}
+
+		isolateBrowser := func(stageName string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if rErr := session.Restart(ctx); rErr != nil {
+				if checkCanceled(rErr) {
+					return context.Canceled
+				}
 				log("  [BROWSER REFRESH WARNING] Failed to isolate session for %s: %v\n", stageName, rErr)
 			}
+			return nil
+		}
+
+		runMATSStage := func(stageName, progressTitle, logTitle, errTag string, fn func() error) error {
+			if err := isolateBrowser(stageName); err != nil {
+				return err
+			}
+			stageIdx++
+			log("\n>>> [%d/%d] %s...\n", stageIdx, totalStages, logTitle)
+			reportProgress(stageIdx, 0, progressTitle)
+			if err := fn(); err != nil {
+				if checkCanceled(err) {
+					return context.Canceled
+				}
+				log("  [%s] %v\n", errTag, err)
+			}
+			return ctx.Err()
 		}
 
 		// Stage 1 & 2 (Optional, early): Remote HPC Radar Images & MRMS Observations
 		// Running HPC retrieval first guarantees user can provide PIN/YubiKey MFA immediately at pipeline launch
 		if hasRadarCases {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			stageIdx++
 			log(">>> [%d/%d] Retrieving Synoptic Radar Forecast Images from HPC Clusters...\n", stageIdx, totalStages)
 			reportProgress(stageIdx, 0, "HPC Radar Retrieval")
@@ -370,173 +401,161 @@ func Run(ctx context.Context, req Request, logFn func(string)) error {
 				log("  [ALL CACHED] All radar forecast images (%d files) already available locally. Skipping HPC authentication & retrieval.\n", totalImg)
 				reportProgress(stageIdx, 100, "All cached locally")
 			} else {
-				err = hpc.DownloadRadarImages(models, crefDir, radarCases, req.ForceFetch, func(pct int, msg string) {
+				err = hpc.DownloadRadarImages(ctx, models, crefDir, radarCases, req.ForceFetch, func(pct int, msg string) {
 					reportProgress(stageIdx, pct, msg)
 				}, func(s string) { log("%s", s) })
 				if err != nil {
+					if checkCanceled(err) {
+						return context.Canceled
+					}
 					log("  [HPC RADAR ERROR] %v\n", err)
 				}
 			}
 
-			isolateBrowser("MRMS Observations")
+			if err := isolateBrowser("MRMS Observations"); err != nil {
+				return err
+			}
 			stageIdx++
 			log("\n>>> [%d/%d] Retrieving Observed MRMS Maps from NOAA NSSL Product Viewer...\n", stageIdx, totalStages)
 			reportProgress(stageIdx, 0, "MRMS Observations")
 
-			err = mrmsClient.FetchRadarImages(radarCases, crefDir, req.ForceFetch, func(pct int, msg string) {
+			err = mrmsClient.FetchRadarImages(ctx, radarCases, crefDir, req.ForceFetch, func(pct int, msg string) {
 				reportProgress(stageIdx, pct, msg)
 			})
 			if err != nil {
+				if checkCanceled(err) {
+					return context.Canceled
+				}
 				log("  [MRMS RADAR ERROR] %v\n", err)
 			}
 		}
 
 		// Surface Dieoff
-		isolateBrowser("Surface Dieoff")
-		stageIdx++
-		log("\n>>> [%d/%d] Fetching Surface Dieoff Verification...\n", stageIdx, totalStages)
-		reportProgress(stageIdx, 0, "Surface Dieoff")
-		err = matsClient.FetchSurfaceDieoff(ctx, models, req.SfcDates, colorMap, matsDir, regions, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [SURFACE ERROR] %v\n", err)
+		if err := runMATSStage("Surface Dieoff", "Surface Dieoff", "Fetching Surface Dieoff Verification", "SURFACE ERROR", func() error {
+			return matsClient.FetchSurfaceDieoff(ctx, models, req.SfcDates, colorMap, matsDir, regions, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 
 		// Surface Time Series
 		if len(sfcLeads) > 0 {
-			isolateBrowser("Surface Time Series")
-			stageIdx++
-			log("\n>>> [%d/%d] Fetching Surface Time Series (%s)...\n", stageIdx, totalStages, strings.Join(sfcLeads, "h, ")+"h")
-			reportProgress(stageIdx, 0, "Surface Time Series")
-			err = matsClient.FetchSurfaceTimeSeries(ctx, models, req.SfcDates, colorMap, matsDir, regions, sfcLeads, req.ForceFetch, func(curr, total int, msg string) {
-				pct := int(float64(curr) / float64(total) * 100.0)
-				reportProgress(stageIdx, pct, msg)
-			})
-			if err != nil {
-				log("  [SURFACE TS ERROR] %v\n", err)
+			title := fmt.Sprintf("Fetching Surface Time Series (%s)", strings.Join(sfcLeads, "h, ")+"h")
+			if err := runMATSStage("Surface Time Series", "Surface Time Series", title, "SURFACE TS ERROR", func() error {
+				return matsClient.FetchSurfaceTimeSeries(ctx, models, req.SfcDates, colorMap, matsDir, regions, sfcLeads, req.ForceFetch, func(curr, total int, msg string) {
+					pct := int(float64(curr) / float64(total) * 100.0)
+					reportProgress(stageIdx, pct, msg)
+				})
+			}); err != nil {
+				return err
 			}
 		} else {
 			log("\n>>> Surface Time Series skipped (0 lead hours selected).\n")
 		}
 
 		// Upper Air Dieoff against RAOBs
-		isolateBrowser("Upper Air Dieoff")
-		stageIdx++
-		log("\n>>> [%d/%d] Fetching Upper Air Dieoff against RAOBs...\n", stageIdx, totalStages)
-		reportProgress(stageIdx, 0, "Upper Air RAOBs Dieoff")
-		err = matsClient.FetchUpperAirDieoff(ctx, models, req.UaDates, colorMap, matsDir, regions, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [UPPER AIR ERROR] %v\n", err)
+		if err := runMATSStage("Upper Air Dieoff", "Upper Air RAOBs Dieoff", "Fetching Upper Air Dieoff against RAOBs", "UPPER AIR ERROR", func() error {
+			return matsClient.FetchUpperAirDieoff(ctx, models, req.UaDates, colorMap, matsDir, regions, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 
 		// Upper Air Profiles
 		if len(uaLeads) > 0 {
-			isolateBrowser("Upper Air Profiles")
-			stageIdx++
-			log("\n>>> [%d/%d] Fetching Upper Air Profiles (%s)...\n", stageIdx, totalStages, strings.Join(uaLeads, "h, ")+"h")
-			reportProgress(stageIdx, 0, "Upper Air Profiles")
-			err = matsClient.FetchUpperAirProfiles(ctx, models, req.UaDates, colorMap, matsDir, regions, uaLeads, req.ForceFetch, func(curr, total int, msg string) {
-				pct := int(float64(curr) / float64(total) * 100.0)
-				reportProgress(stageIdx, pct, msg)
-			})
-			if err != nil {
-				log("  [UPPER AIR PROFILE ERROR] %v\n", err)
+			title := fmt.Sprintf("Fetching Upper Air Profiles (%s)", strings.Join(uaLeads, "h, ")+"h")
+			if err := runMATSStage("Upper Air Profiles", "Upper Air Profiles", title, "UPPER AIR PROFILE ERROR", func() error {
+				return matsClient.FetchUpperAirProfiles(ctx, models, req.UaDates, colorMap, matsDir, regions, uaLeads, req.ForceFetch, func(curr, total int, msg string) {
+					pct := int(float64(curr) / float64(total) * 100.0)
+					reportProgress(stageIdx, pct, msg)
+				})
+			}); err != nil {
+				return err
 			}
 		} else {
 			log("\n>>> Upper Air Profiles skipped (0 lead hours selected).\n")
 		}
 
 		// Upper Air AMDAR
-		isolateBrowser("Upper Air AMDAR")
-		stageIdx++
-		amdarTitle := "Upper Air AMDAR (Dieoff only)"
+		amdarTitle := "Checking Upper Air AMDAR (Dieoff only)"
 		if len(uaLeads) > 0 {
-			amdarTitle = fmt.Sprintf("Upper Air AMDAR (Dieoff + Profiles %s)", strings.Join(uaLeads, "h, ")+"h")
+			amdarTitle = fmt.Sprintf("Checking Upper Air AMDAR (Dieoff + Profiles %s)", strings.Join(uaLeads, "h, ")+"h")
 		}
-		log("\n>>> [%d/%d] Checking %s...\n", stageIdx, totalStages, amdarTitle)
-		reportProgress(stageIdx, 0, "Upper Air AMDAR")
-		err = matsClient.FetchUpperAirAMDAR(ctx, models, req.UaDates, colorMap, matsDir, uaLeads, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [AMDAR ERROR] %v\n", err)
+		if err := runMATSStage("Upper Air AMDAR", "Upper Air AMDAR", amdarTitle, "AMDAR ERROR", func() error {
+			return matsClient.FetchUpperAirAMDAR(ctx, models, req.UaDates, colorMap, matsDir, uaLeads, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 
 		// Upper Air Time Series
 		if len(uaTSLeads) > 0 {
-			isolateBrowser("Upper Air Time Series")
-			stageIdx++
-			log("\n>>> [%d/%d] Fetching Upper Air Time Series (%s)...\n", stageIdx, totalStages, strings.Join(uaTSLeads, "h, ")+"h")
-			reportProgress(stageIdx, 0, "Upper Air Time Series")
-			err = matsClient.FetchUpperAirTimeSeries(ctx, models, req.UaDates, colorMap, matsDir, regions, uaTSLeads, req.ForceFetch, func(curr, total int, msg string) {
-				pct := int(float64(curr) / float64(total) * 100.0)
-				reportProgress(stageIdx, pct, msg)
-			})
-			if err != nil {
-				log("  [UPPER AIR TS ERROR] %v\n", err)
+			title := fmt.Sprintf("Fetching Upper Air Time Series (%s)", strings.Join(uaTSLeads, "h, ")+"h")
+			if err := runMATSStage("Upper Air Time Series", "Upper Air Time Series", title, "UPPER AIR TS ERROR", func() error {
+				return matsClient.FetchUpperAirTimeSeries(ctx, models, req.UaDates, colorMap, matsDir, regions, uaTSLeads, req.ForceFetch, func(curr, total int, msg string) {
+					pct := int(float64(curr) / float64(total) * 100.0)
+					reportProgress(stageIdx, pct, msg)
+				})
+			}); err != nil {
+				return err
 			}
 		} else {
 			log("\n>>> Upper Air Time Series skipped (0 lead hours selected).\n")
 		}
 
 		// Radar Composite Reflectivity
-		isolateBrowser("Radar Reflectivity")
-		stageIdx++
-		radarTitle := "Radar Reflectivity (Dieoff only)"
+		radarTitle := "Fetching Radar Reflectivity (Dieoff only)"
 		if len(radarLeads) > 0 {
-			radarTitle = fmt.Sprintf("Radar Reflectivity (Dieoff + TS: %s)", strings.Join(radarLeads, "h, ")+"h")
+			radarTitle = fmt.Sprintf("Fetching Radar Reflectivity (Dieoff + TS: %s)", strings.Join(radarLeads, "h, ")+"h")
 		}
-		log("\n>>> [%d/%d] Fetching %s...\n", stageIdx, totalStages, radarTitle)
-		reportProgress(stageIdx, 0, "Radar Reflectivity")
-		err = matsClient.FetchReflectivity(ctx, models, radarDates, colorMap, matsDir, regions, radarLeads, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [RADAR ERROR] %v\n", err)
+		if err := runMATSStage("Radar Reflectivity", "Radar Reflectivity", radarTitle, "RADAR ERROR", func() error {
+			return matsClient.FetchReflectivity(ctx, models, radarDates, colorMap, matsDir, regions, radarLeads, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 
 		// Cloud Ceiling
-		isolateBrowser("Cloud Ceiling")
-		stageIdx++
-		ceilTitle := "Cloud Ceiling (Dieoff only)"
+		ceilTitle := "Fetching Cloud Ceiling (Dieoff only)"
 		if len(ceilvisLeads) > 0 {
-			ceilTitle = fmt.Sprintf("Cloud Ceiling (Dieoff + TS: %s)", strings.Join(ceilvisLeads, "h, ")+"h")
+			ceilTitle = fmt.Sprintf("Fetching Cloud Ceiling (Dieoff + TS: %s)", strings.Join(ceilvisLeads, "h, ")+"h")
 		}
-		log("\n>>> [%d/%d] Fetching %s...\n", stageIdx, totalStages, ceilTitle)
-		reportProgress(stageIdx, 0, "Cloud Ceiling")
-		err = matsClient.FetchCeiling(ctx, models, ceilvisDates, colorMap, matsDir, regions, ceilvisLeads, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [CEILING ERROR] %v\n", err)
+		if err := runMATSStage("Cloud Ceiling", "Cloud Ceiling", ceilTitle, "CEILING ERROR", func() error {
+			return matsClient.FetchCeiling(ctx, models, ceilvisDates, colorMap, matsDir, regions, ceilvisLeads, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 
 		// Visibility
-		isolateBrowser("Visibility")
-		stageIdx++
-		visTitle := "Visibility (Dieoff only)"
+		visTitle := "Fetching Visibility (Dieoff only)"
 		if len(ceilvisLeads) > 0 {
-			visTitle = fmt.Sprintf("Visibility (Dieoff + TS: %s)", strings.Join(ceilvisLeads, "h, ")+"h")
+			visTitle = fmt.Sprintf("Fetching Visibility (Dieoff + TS: %s)", strings.Join(ceilvisLeads, "h, ")+"h")
 		}
-		log("\n>>> [%d/%d] Fetching %s...\n", stageIdx, totalStages, visTitle)
-		reportProgress(stageIdx, 0, "Visibility")
-		err = matsClient.FetchVisibility(ctx, models, ceilvisDates, colorMap, matsDir, regions, ceilvisLeads, req.ForceFetch, func(curr, total int, msg string) {
-			pct := int(float64(curr) / float64(total) * 100.0)
-			reportProgress(stageIdx, pct, msg)
-		})
-		if err != nil {
-			log("  [VISIBILITY ERROR] %v\n", err)
+		if err := runMATSStage("Visibility", "Visibility", visTitle, "VISIBILITY ERROR", func() error {
+			return matsClient.FetchVisibility(ctx, models, ceilvisDates, colorMap, matsDir, regions, ceilvisLeads, req.ForceFetch, func(curr, total int, msg string) {
+				pct := int(float64(curr) / float64(total) * 100.0)
+				reportProgress(stageIdx, pct, msg)
+			})
+		}); err != nil {
+			return err
 		}
 	} else {
 		log(">>> [--skip-fetch] Skipping online data downloads; reusing cached local plots.\n")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Final Stage: Presentation Generation (PPTX + HTML)

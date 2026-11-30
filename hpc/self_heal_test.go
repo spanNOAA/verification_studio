@@ -1,8 +1,13 @@
 package hpc
 
 import (
+	"context"
+	"errors"
 	"net"
 	"testing"
+	"time"
+
+	"verification_studio/mats"
 )
 
 func TestDetectTunnelPortEmpty(t *testing.T) {
@@ -57,4 +62,30 @@ func TestPreflightSelfHealSafe(t *testing.T) {
 func TestCleanKnownHostEntryEmpty(t *testing.T) {
 	// Should not panic or fail on empty input
 	CleanKnownHostEntry("")
+}
+
+func TestEnsureConnectionAndDownloadCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	ok := EnsureConnection(ctx, "gaea-c6", nil, func(string) {})
+	if ok {
+		t.Fatalf("expected EnsureConnection to return false when canceled")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("EnsureConnection took too long on canceled context: %v", time.Since(start))
+	}
+
+	models := []mats.Model{{ID: "exp1", Name: "exp1", Cluster: "gaea-c6", Path: "/gpfs/f6/test"}}
+	cases := []RadarCase{{Date: "20240508", Cycle: "00", Fhr: 1, Title: "1h"}}
+
+	start = time.Now()
+	err := DownloadRadarImages(ctx, models, t.TempDir(), cases, true, nil, func(string) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from DownloadRadarImages, got %v", err)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("DownloadRadarImages took too long on canceled context: %v", time.Since(start))
+	}
 }

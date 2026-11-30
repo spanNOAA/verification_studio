@@ -1,7 +1,10 @@
 package pipeline
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -68,5 +71,35 @@ func TestParseRadarCases(t *testing.T) {
 	}
 	if cases[2].Date != "20240509" || cases[2].Cycle != "12" || cases[2].Fhr != 6 {
 		t.Errorf("Unexpected case 2: %+v", cases[2])
+	}
+}
+
+func TestRunStopsBeforePresentationWhenCanceled(t *testing.T) {
+	outDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	req := Request{
+		Title:        "Cancel Test",
+		OutputDir:    outDir,
+		ReportName:   "should_not_exist",
+		ModelsText:   "RRFS_A",
+		SfcDates:     "05/06/2024 00:00 - 05/07/2024 00:00",
+		UaDates:      "05/06/2024 00:00 - 05/07/2024 00:00",
+		RadarDates:   "05/06/2024 00:00 - 05/07/2024 00:00",
+		CeilVisDates: "05/06/2024 00:00 - 05/07/2024 00:00",
+		SkipFetch:    true,
+	}
+
+	err := Run(ctx, req, func(string) {})
+	if err == nil {
+		t.Fatalf("expected Run to return an error on canceled context")
+	}
+
+	if _, statErr := os.Stat(filepath.Join(outDir, "should_not_exist.pptx")); !os.IsNotExist(statErr) {
+		t.Errorf("PPTX report should not be created when context is canceled")
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "should_not_exist.html")); !os.IsNotExist(statErr) {
+		t.Errorf("HTML report should not be created when context is canceled")
 	}
 }

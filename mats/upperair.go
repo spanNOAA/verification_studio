@@ -3,7 +3,6 @@ package mats
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -40,6 +39,9 @@ func (c *Client) FetchUpperAirDieoff(
 
 	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		c.Log("  [UPPER AIR NOTICE] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
 	}
@@ -62,6 +64,9 @@ func (c *Client) FetchUpperAirDieoff(
 		}
 
 		for _, v := range UADieoffVars {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			currentStep++
 			fn := fmt.Sprintf("ua_dieoff_%s%s.png", v.Tag, regTag)
 			outPath := filepath.Join(outDir, fn)
@@ -71,12 +76,10 @@ func (c *Client) FetchUpperAirDieoff(
 			}
 
 			if forceFetch || !isFileValid(outPath) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fn, 2, 2*time.Second, func() error {
+				if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR WARNING", func() error {
 					return c.fetchSingleUADieoff(validModels, uaDates, colorMap, regLabel, v.MATSLabel, outPath)
 				}); err != nil {
-					c.Log("  [UPPER AIR WARNING] Failed to fetch UA Dieoff (%s, %s): %v. Slot left empty.\n", v.MATSLabel, reg, err)
-					_ = os.Remove(outPath)
+					return err
 				}
 			} else {
 				c.Log("  [CACHE HIT] Using cached: %s\n", fn)
@@ -151,33 +154,7 @@ func (c *Client) fetchSingleUADieoff(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
 }
 
 // UAProfileConfig defines vertical profile configurations.
@@ -222,6 +199,9 @@ func (c *Client) FetchUpperAirProfiles(
 
 	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		c.Log("  [UPPER AIR PROFILE NOTICE] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
 	}
@@ -249,6 +229,9 @@ func (c *Client) FetchUpperAirProfiles(
 		}
 
 		for _, cfg := range configs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			currentStep++
 			fn := fmt.Sprintf("ua_prof_%sh_%s%s.png", cfg.Fhr, cfg.VarTag, regTag)
 			outPath := filepath.Join(outDir, fn)
@@ -258,12 +241,10 @@ func (c *Client) FetchUpperAirProfiles(
 			}
 
 			if forceFetch || !isFileValid(outPath) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fn, 2, 2*time.Second, func() error {
+				if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR WARNING", func() error {
 					return c.fetchSingleUAProfile(validModels, uaDates, colorMap, regLabel, cfg, outPath)
 				}); err != nil {
-					c.Log("  [UPPER AIR WARNING] Failed to fetch UA Profile (%s): %v. Slot left empty.\n", fn, err)
-					_ = os.Remove(outPath)
+					return err
 				}
 			} else {
 				c.Log("  [CACHE HIT] Using cached: %s\n", fn)
@@ -338,33 +319,7 @@ func (c *Client) fetchSingleUAProfile(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
 }
 
 // FetchUpperAirAMDAR queries aircraft AMDAR observations for both Dieoff and Profiles.
@@ -382,6 +337,9 @@ func (c *Client) FetchUpperAirAMDAR(
 		Database: "AMDAR (Traditional)",
 	})
 	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
 		c.Log("  [AMDAR NOTICE] Could not query AMDAR database: %v. Gracefully skipping.\n", err)
 		return nil
 	}
@@ -411,6 +369,9 @@ func (c *Client) FetchUpperAirAMDAR(
 
 	// 1. AMDAR Dieoff
 	for _, v := range amdarDieoffVars {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		currentStep++
 		fn := fmt.Sprintf("amdar_dieoff_%s.png", v.Tag)
 		outPath := filepath.Join(outDir, fn)
@@ -420,12 +381,10 @@ func (c *Client) FetchUpperAirAMDAR(
 		}
 
 		if forceFetch || !isFileValid(outPath) {
-			time.Sleep(300 * time.Millisecond)
-			if err := c.RetryFetch(fn, 2, 2*time.Second, func() error {
+			if err := c.fetchWithGuard(ctx, fn, outPath, "AMDAR WARNING", func() error {
 				return c.fetchSingleAMDARDieoff(validModels, uaDates, colorMap, v.MATSLabel, outPath)
 			}); err != nil {
-				c.Log("  [AMDAR WARNING] Failed to fetch AMDAR Dieoff (%s): %v. Slot left empty.\n", v.MATSLabel, err)
-				_ = os.Remove(outPath)
+				return err
 			}
 		} else {
 			c.Log("  [CACHE HIT] Using cached: %s\n", fn)
@@ -434,6 +393,9 @@ func (c *Client) FetchUpperAirAMDAR(
 
 	// 2. AMDAR Profiles
 	for _, cfg := range amdarProfConfigs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		currentStep++
 		fn := fmt.Sprintf("amdar_prof_%sh_%s.png", cfg.Fhr, cfg.VarTag)
 		outPath := filepath.Join(outDir, fn)
@@ -443,12 +405,10 @@ func (c *Client) FetchUpperAirAMDAR(
 		}
 
 		if forceFetch || !isFileValid(outPath) {
-			time.Sleep(300 * time.Millisecond)
-			if err := c.RetryFetch(fn, 2, 2*time.Second, func() error {
+			if err := c.fetchWithGuard(ctx, fn, outPath, "AMDAR WARNING", func() error {
 				return c.fetchSingleAMDARProfile(validModels, uaDates, colorMap, cfg, outPath)
 			}); err != nil {
-				c.Log("  [AMDAR WARNING] Failed to fetch AMDAR Profile (%s): %v. Slot left empty.\n", fn, err)
-				_ = os.Remove(outPath)
+				return err
 			}
 		} else {
 			c.Log("  [CACHE HIT] Using cached: %s\n", fn)
@@ -524,33 +484,7 @@ func (c *Client) fetchSingleAMDARDieoff(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
 }
 
 func (c *Client) fetchSingleAMDARProfile(
@@ -619,31 +553,5 @@ func (c *Client) fetchSingleAMDARProfile(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
 }

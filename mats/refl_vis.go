@@ -3,7 +3,6 @@ package mats
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,6 +26,110 @@ var radarThresholds = []thresholdSpec{
 	{MATSValue: "35 (reflectivity >= 35 dBZ)", Tag: "35dbz", Label: "35 dBZ"},
 }
 
+// fetchThresholdSuite runs Dieoff + TimeSeries CSI/Bias fetches uniformly for Radar, Ceiling, and Visibility.
+func (c *Client) fetchThresholdSuite(
+	ctx context.Context,
+	models []Model,
+	dates string,
+	colorMap map[string]string,
+	outDir string,
+	regions []string,
+	leads []string,
+	forceFetch bool,
+	pageURL, variable, warnPrefix, filePrefix, titlePrefix, defaultRegLabel string,
+	regLabels map[string]string,
+	thresholds []thresholdSpec,
+	onProgress func(current, total int, message string),
+	fetchChart func(plotType, regLabel, threshStr, stat, fhr, dates string, colorMap map[string]string, models []Model, outPath string) error,
+) error {
+	if len(regions) == 0 {
+		regions = []string{"all"}
+	}
+
+	validModels, err := c.CheckAvailableModels(ctx, pageURL, models, CheckOptions{
+		Variable: variable,
+	})
+	if err != nil {
+		if isCanceled(ctx, err) {
+			return context.Canceled
+		}
+		c.Log("  [%s] Failed to connect/query MATS %s: %v. Skipping.\n", warnPrefix, titlePrefix, err)
+		return nil
+	}
+	if len(validModels) == 0 {
+		c.Log("  [%s] None of the requested models exist in MATS %s database. Skipping.\n", warnPrefix, titlePrefix)
+		return nil
+	}
+
+	sortedLeads := SortLeadHours(leads)
+	totalSteps := len(regions) * (len(thresholds)*2 + len(sortedLeads)*len(thresholds)*2)
+	currentStep := 0
+
+	stats := []struct {
+		Tag       string
+		Short     string
+		MATSValue string
+	}{
+		{"csi", "CSI", "CSI (Critical Success Index)"},
+		{"bias", "Bias", "Bias (Forecast / Actual)"},
+	}
+
+	runItem := func(fn, progressMsg, plotType, regLabel, threshVal, statVal, fhr string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		currentStep++
+		outPath := filepath.Join(outDir, fn)
+		if onProgress != nil {
+			onProgress(currentStep, totalSteps, progressMsg)
+		}
+		if !forceFetch && isFileValid(outPath) {
+			c.Log("  [CACHE HIT] Using cached: %s\n", fn)
+			return nil
+		}
+		return c.fetchWithGuard(ctx, fn, outPath, warnPrefix, func() error {
+			return fetchChart(plotType, regLabel, threshVal, statVal, fhr, dates, colorMap, validModels, outPath)
+		})
+	}
+
+	for _, reg := range regions {
+		regTag := ""
+		if reg != "all" {
+			regTag = "_" + reg
+		}
+		regLabel := regLabels[reg]
+		if regLabel == "" {
+			regLabel = defaultRegLabel
+		}
+
+		// 1. Dieoff: CSI & Bias
+		for _, th := range thresholds {
+			for _, st := range stats {
+				fn := fmt.Sprintf("%s_dieoff_%s_%s%s.png", filePrefix, st.Tag, th.Tag, regTag)
+				msg := fmt.Sprintf("%s %s Dieoff (%s): %s", titlePrefix, st.Short, reg, th.Label)
+				if err := runItem(fn, msg, "Dieoff", regLabel, th.MATSValue, st.MATSValue, ""); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 2. Time Series across requested leads: CSI & Bias
+		for _, fhr := range sortedLeads {
+			for _, th := range thresholds {
+				for _, st := range stats {
+					fn := fmt.Sprintf("%s_ts_%sh_%s_%s%s.png", filePrefix, fhr, st.Tag, th.Tag, regTag)
+					msg := fmt.Sprintf("%s %sh TS %s (%s): %s", titlePrefix, fhr, st.Short, reg, th.Label)
+					if err := runItem(fn, msg, "TimeSeries", regLabel, th.MATSValue, st.MATSValue, fhr); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 // FetchReflectivity retrieves radar composite reflectivity verification (Dieoff & TS across lead hours).
 func (c *Client) FetchReflectivity(
 	ctx context.Context,
@@ -39,123 +142,11 @@ func (c *Client) FetchReflectivity(
 	forceFetch bool,
 	onProgress func(current, total int, message string),
 ) error {
-	if len(regions) == 0 {
-		regions = []string{"all"}
-	}
-
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/radar", models, CheckOptions{
-		Variable: "Composite Reflectivity",
-	})
-	if err != nil {
-		c.Log("  [RADAR WARNING] Failed to connect to MATS Radar: %v. Skipping radar verification.\n", err)
-		return nil
-	}
-	if len(validModels) == 0 {
-		c.Log("  [RADAR WARNING] None of the requested models exist in MATS Radar database. Skipping radar verification.\n")
-		return nil
-	}
-
-	sortedLeads := SortLeadHours(leads)
-
-	totalSteps := len(regions) * (len(radarThresholds)*2 + len(sortedLeads)*len(radarThresholds)*2)
-	currentStep := 0
-
-	for _, reg := range regions {
-		regTag := ""
-		if reg != "all" {
-			regTag = "_" + reg
-		}
-		regLabel := RadarRegionLabels[reg]
-		if regLabel == "" {
-			regLabel = "Continental US"
-		}
-
-		// 1. Dieoff: CSI & Bias
-		for _, th := range radarThresholds {
-			// CSI
-			currentStep++
-			fnCSI := fmt.Sprintf("ref_dieoff_csi_%s%s.png", th.Tag, regTag)
-			outCSI := filepath.Join(outDir, fnCSI)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Radar CSI Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outCSI) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-					return c.fetchSingleRadarChart("Dieoff", regLabel, th.MATSValue, "CSI (Critical Success Index)", "", sfcDates, colorMap, validModels, outCSI)
-				}); err != nil {
-					c.Log("  [RADAR WARNING] Failed to fetch Radar CSI Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outCSI)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-			}
-
-			// Bias
-			currentStep++
-			fnBias := fmt.Sprintf("ref_dieoff_bias_%s%s.png", th.Tag, regTag)
-			outBias := filepath.Join(outDir, fnBias)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Radar Bias Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outBias) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-					return c.fetchSingleRadarChart("Dieoff", regLabel, th.MATSValue, "Bias (Forecast / Actual)", "", sfcDates, colorMap, validModels, outBias)
-				}); err != nil {
-					c.Log("  [RADAR WARNING] Failed to fetch Radar Bias Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outBias)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-			}
-		}
-
-		// 2. Time Series across requested leads (CSI & Bias)
-		for _, fhr := range sortedLeads {
-			for _, th := range radarThresholds {
-				// TS CSI
-				currentStep++
-				fnCSI := fmt.Sprintf("ref_ts_%sh_csi_%s%s.png", fhr, th.Tag, regTag)
-				outCSI := filepath.Join(outDir, fnCSI)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Radar %sh TS CSI (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outCSI) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-						return c.fetchSingleRadarChart("TimeSeries", regLabel, th.MATSValue, "CSI (Critical Success Index)", fhr, sfcDates, colorMap, validModels, outCSI)
-					}); err != nil {
-						c.Log("  [RADAR WARNING] Failed to fetch Radar %sh TS CSI (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outCSI)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-				}
-
-				// TS Bias
-				currentStep++
-				fnBias := fmt.Sprintf("ref_ts_%sh_bias_%s%s.png", fhr, th.Tag, regTag)
-				outBias := filepath.Join(outDir, fnBias)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Radar %sh TS Bias (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outBias) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-						return c.fetchSingleRadarChart("TimeSeries", regLabel, th.MATSValue, "Bias (Forecast / Actual)", fhr, sfcDates, colorMap, validModels, outBias)
-					}); err != nil {
-						c.Log("  [RADAR WARNING] Failed to fetch Radar %sh TS Bias (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outBias)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-				}
-			}
-		}
-	}
-
-	return nil
+	return c.fetchThresholdSuite(
+		ctx, models, sfcDates, colorMap, outDir, regions, leads, forceFetch,
+		"https://gsl.noaa.gov/mats/radar", "Composite Reflectivity", "RADAR WARNING", "ref", "Radar", "Continental US",
+		RadarRegionLabels, radarThresholds, onProgress, c.fetchSingleRadarChart,
+	)
 }
 
 func (c *Client) fetchSingleRadarChart(
@@ -205,33 +196,7 @@ func (c *Client) fetchSingleRadarChart(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
 }
 
 // --------------------------------------------------------------------------
@@ -256,123 +221,14 @@ func (c *Client) FetchCeiling(
 	forceFetch bool,
 	onProgress func(current, total int, message string),
 ) error {
-	if len(regions) == 0 {
-		regions = []string{"all"}
-	}
-
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/ceil-vis", models, CheckOptions{
-		Variable: "Ceiling",
-	})
-	if err != nil {
-		c.Log("  [CEILING NOTICE] Failed to query MATS Ceiling: %v. Gracefully skipping.\n", err)
-		return nil
-	}
-	if len(validModels) == 0 {
-		c.Log("  [CEILING WARNING] None of the requested models exist in MATS Ceiling database. Skipping.\n")
-		return nil
-	}
-
-	sortedLeads := SortLeadHours(leads)
-
-	totalSteps := len(regions) * (len(ceilingThresholds)*2 + len(sortedLeads)*len(ceilingThresholds)*2)
-	currentStep := 0
-
-	for _, reg := range regions {
-		regTag := ""
-		if reg != "all" {
-			regTag = "_" + reg
-		}
-		regLabel := CeilVisRegionLabels[reg]
-		if regLabel == "" {
-			regLabel = "All HRRR domain"
-		}
-
-		// 1. Dieoff: CSI & Bias
-		for _, th := range ceilingThresholds {
-			// CSI
-			currentStep++
-			fnCSI := fmt.Sprintf("ceil_dieoff_csi_%s%s.png", th.Tag, regTag)
-			outCSI := filepath.Join(outDir, fnCSI)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Ceiling CSI Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outCSI) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-					return c.fetchSingleCeilVisChart("Dieoff", "Ceiling", regLabel, th.MATSValue, "CSI (Critical Success Index)", "", sfcDates, colorMap, validModels, outCSI)
-				}); err != nil {
-					c.Log("  [CEILING WARNING] Failed to fetch Ceiling CSI Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outCSI)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-			}
-
-			// Bias
-			currentStep++
-			fnBias := fmt.Sprintf("ceil_dieoff_bias_%s%s.png", th.Tag, regTag)
-			outBias := filepath.Join(outDir, fnBias)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Ceiling Bias Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outBias) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-					return c.fetchSingleCeilVisChart("Dieoff", "Ceiling", regLabel, th.MATSValue, "Bias (Forecast / Actual)", "", sfcDates, colorMap, validModels, outBias)
-				}); err != nil {
-					c.Log("  [CEILING WARNING] Failed to fetch Ceiling Bias Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outBias)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-			}
-		}
-
-		// 2. Time Series across requested leads (CSI & Bias)
-		for _, fhr := range sortedLeads {
-			for _, th := range ceilingThresholds {
-				// TS CSI
-				currentStep++
-				fnCSI := fmt.Sprintf("ceil_ts_%sh_csi_%s%s.png", fhr, th.Tag, regTag)
-				outCSI := filepath.Join(outDir, fnCSI)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Ceiling %sh TS CSI (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outCSI) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-						return c.fetchSingleCeilVisChart("TimeSeries", "Ceiling", regLabel, th.MATSValue, "CSI (Critical Success Index)", fhr, sfcDates, colorMap, validModels, outCSI)
-					}); err != nil {
-						c.Log("  [CEILING WARNING] Failed to fetch Ceiling %sh TS CSI (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outCSI)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-				}
-
-				// TS Bias
-				currentStep++
-				fnBias := fmt.Sprintf("ceil_ts_%sh_bias_%s%s.png", fhr, th.Tag, regTag)
-				outBias := filepath.Join(outDir, fnBias)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Ceiling %sh TS Bias (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outBias) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-						return c.fetchSingleCeilVisChart("TimeSeries", "Ceiling", regLabel, th.MATSValue, "Bias (Forecast / Actual)", fhr, sfcDates, colorMap, validModels, outBias)
-					}); err != nil {
-						c.Log("  [CEILING WARNING] Failed to fetch Ceiling %sh TS Bias (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outBias)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-				}
-			}
-		}
-	}
-
-	return nil
+	return c.fetchThresholdSuite(
+		ctx, models, sfcDates, colorMap, outDir, regions, leads, forceFetch,
+		"https://gsl.noaa.gov/mats/ceil-vis", "Ceiling", "CEILING WARNING", "ceil", "Ceiling", "All HRRR domain",
+		CeilVisRegionLabels, ceilingThresholds, onProgress,
+		func(plotType, regLabel, threshStr, stat, fhr, dates string, colorMap map[string]string, models []Model, outPath string) error {
+			return c.fetchSingleCeilVisChart(plotType, "Ceiling", regLabel, threshStr, stat, fhr, dates, colorMap, models, outPath)
+		},
+	)
 }
 
 // --------------------------------------------------------------------------
@@ -397,123 +253,14 @@ func (c *Client) FetchVisibility(
 	forceFetch bool,
 	onProgress func(current, total int, message string),
 ) error {
-	if len(regions) == 0 {
-		regions = []string{"all"}
-	}
-
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/ceil-vis", models, CheckOptions{
-		Variable: "Visibility",
-	})
-	if err != nil {
-		c.Log("  [VISIBILITY NOTICE] Failed to query MATS Visibility: %v. Gracefully skipping.\n", err)
-		return nil
-	}
-	if len(validModels) == 0 {
-		c.Log("  [VISIBILITY WARNING] None of the requested models exist in MATS Visibility database. Skipping.\n")
-		return nil
-	}
-
-	sortedLeads := SortLeadHours(leads)
-
-	totalSteps := len(regions) * (len(visThresholds)*2 + len(sortedLeads)*len(visThresholds)*2)
-	currentStep := 0
-
-	for _, reg := range regions {
-		regTag := ""
-		if reg != "all" {
-			regTag = "_" + reg
-		}
-		regLabel := CeilVisRegionLabels[reg]
-		if regLabel == "" {
-			regLabel = "All HRRR domain"
-		}
-
-		// 1. Dieoff: CSI & Bias
-		for _, th := range visThresholds {
-			// CSI
-			currentStep++
-			fnCSI := fmt.Sprintf("vis_dieoff_csi_%s%s.png", th.Tag, regTag)
-			outCSI := filepath.Join(outDir, fnCSI)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Visibility CSI Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outCSI) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-					return c.fetchSingleCeilVisChart("Dieoff", "Visibility", regLabel, th.MATSValue, "CSI (Critical Success Index)", "", sfcDates, colorMap, validModels, outCSI)
-				}); err != nil {
-					c.Log("  [VISIBILITY WARNING] Failed to fetch Visibility CSI Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outCSI)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-			}
-
-			// Bias
-			currentStep++
-			fnBias := fmt.Sprintf("vis_dieoff_bias_%s%s.png", th.Tag, regTag)
-			outBias := filepath.Join(outDir, fnBias)
-			if onProgress != nil {
-				onProgress(currentStep, totalSteps, fmt.Sprintf("Visibility Bias Dieoff (%s): %s", reg, th.Label))
-			}
-			if forceFetch || !isFileValid(outBias) {
-				time.Sleep(300 * time.Millisecond)
-				if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-					return c.fetchSingleCeilVisChart("Dieoff", "Visibility", regLabel, th.MATSValue, "Bias (Forecast / Actual)", "", sfcDates, colorMap, validModels, outBias)
-				}); err != nil {
-					c.Log("  [VISIBILITY WARNING] Failed to fetch Visibility Bias Dieoff (%s, %s): %v. Slot left empty.\n", th.Label, reg, err)
-					_ = os.Remove(outBias)
-				}
-			} else {
-				c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-			}
-		}
-
-		// 2. Time Series across requested leads (CSI & Bias)
-		for _, fhr := range sortedLeads {
-			for _, th := range visThresholds {
-				// TS CSI
-				currentStep++
-				fnCSI := fmt.Sprintf("vis_ts_%sh_csi_%s%s.png", fhr, th.Tag, regTag)
-				outCSI := filepath.Join(outDir, fnCSI)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Visibility %sh TS CSI (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outCSI) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnCSI, 2, 2*time.Second, func() error {
-						return c.fetchSingleCeilVisChart("TimeSeries", "Visibility", regLabel, th.MATSValue, "CSI (Critical Success Index)", fhr, sfcDates, colorMap, validModels, outCSI)
-					}); err != nil {
-						c.Log("  [VISIBILITY WARNING] Failed to fetch Visibility %sh TS CSI (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outCSI)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnCSI)
-				}
-
-				// TS Bias
-				currentStep++
-				fnBias := fmt.Sprintf("vis_ts_%sh_bias_%s%s.png", fhr, th.Tag, regTag)
-				outBias := filepath.Join(outDir, fnBias)
-				if onProgress != nil {
-					onProgress(currentStep, totalSteps, fmt.Sprintf("Visibility %sh TS Bias (%s): %s", fhr, reg, th.Label))
-				}
-				if forceFetch || !isFileValid(outBias) {
-					time.Sleep(300 * time.Millisecond)
-					if err := c.RetryFetch(fnBias, 2, 2*time.Second, func() error {
-						return c.fetchSingleCeilVisChart("TimeSeries", "Visibility", regLabel, th.MATSValue, "Bias (Forecast / Actual)", fhr, sfcDates, colorMap, validModels, outBias)
-					}); err != nil {
-						c.Log("  [VISIBILITY WARNING] Failed to fetch Visibility %sh TS Bias (%s, %s): %v. Slot left empty.\n", fhr, th.Label, reg, err)
-						_ = os.Remove(outBias)
-					}
-				} else {
-					c.Log("  [CACHE HIT] Using cached: %s\n", fnBias)
-				}
-			}
-		}
-	}
-
-	return nil
+	return c.fetchThresholdSuite(
+		ctx, models, sfcDates, colorMap, outDir, regions, leads, forceFetch,
+		"https://gsl.noaa.gov/mats/ceil-vis", "Visibility", "VISIBILITY WARNING", "vis", "Visibility", "All HRRR domain",
+		CeilVisRegionLabels, visThresholds, onProgress,
+		func(plotType, regLabel, threshStr, stat, fhr, dates string, colorMap map[string]string, models []Model, outPath string) error {
+			return c.fetchSingleCeilVisChart(plotType, "Visibility", regLabel, threshStr, stat, fhr, dates, colorMap, models, outPath)
+		},
+	)
 }
 
 func (c *Client) fetchSingleCeilVisChart(
@@ -563,31 +310,5 @@ func (c *Client) fetchSingleCeilVisChart(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
-		return fmt.Errorf("failed to click plotMatched: %w", err)
-	}
-
-	waitPlotScript := `(() => {
-		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
-		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
-	})()`
-
-	start := time.Now()
-	rendered := false
-	for time.Since(start) < 20*time.Second {
-		ready, _ := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
-		if ready {
-			rendered = true
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	if !rendered {
-		return fmt.Errorf("timed out waiting for Plotly canvas to render")
-	}
-
-	time.Sleep(1500 * time.Millisecond)
-	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
 }
