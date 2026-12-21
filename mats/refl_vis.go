@@ -2,6 +2,7 @@ package mats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -48,10 +49,14 @@ func (c *Client) fetchThresholdSuite(
 
 	validModels, err := c.CheckAvailableModels(ctx, pageURL, models, CheckOptions{
 		Variable: variable,
+		Dates:    dates,
 	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [%s] Failed to connect/query MATS %s: %v. Skipping.\n", warnPrefix, titlePrefix, err)
 		return nil
@@ -87,8 +92,8 @@ func (c *Client) fetchThresholdSuite(
 			c.Log("  [CACHE HIT] Using cached: %s\n", fn)
 			return nil
 		}
-		return c.fetchWithGuard(ctx, fn, outPath, warnPrefix, func() error {
-			return fetchChart(plotType, regLabel, threshVal, statVal, fhr, dates, colorMap, validModels, outPath)
+		return c.fetchChartWithModels(ctx, fn, outPath, warnPrefix, validModels, func(active []Model, targetPath string) error {
+			return fetchChart(plotType, regLabel, threshVal, statVal, fhr, dates, colorMap, active, targetPath)
 		})
 	}
 
@@ -171,6 +176,10 @@ func (c *Client) fetchSingleRadarChart(
 	time.Sleep(600 * time.Millisecond)
 
 	for _, m := range models {
+		dateParam := "curve-dates"
+		if plotType == "TimeSeries" {
+			dateParam = "dates"
+		}
 		params := []string{
 			SetParamJS("data-source", m.ID),
 			SetParamJS("scale", "3 km grid"),
@@ -178,7 +187,7 @@ func (c *Client) fetchSingleRadarChart(
 			SetParamJS("variable", "Composite Reflectivity"),
 			SetParamJS("threshold", threshStr),
 			SetParamJS("statistic", stat),
-			SetParamJS("curve-dates", sfcDates),
+			SetDateRangeJS(dateParam, sfcDates),
 		}
 		if plotType == "Dieoff" {
 			params = append(params, SetParamJS("dieoff-type", "Dieoff"))
@@ -196,7 +205,12 @@ func (c *Client) fetchSingleRadarChart(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	if plotType == "TimeSeries" {
+		if err := c.SetTimeSeriesDates(tabCtx, sfcDates); err != nil {
+			return err
+		}
+	}
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, plotType != "TimeSeries")
 }
 
 // --------------------------------------------------------------------------
@@ -285,6 +299,10 @@ func (c *Client) fetchSingleCeilVisChart(
 	time.Sleep(600 * time.Millisecond)
 
 	for _, m := range models {
+		dateParam := "curve-dates"
+		if plotType == "TimeSeries" {
+			dateParam = "dates"
+		}
 		params := []string{
 			SetParamJS("data-source", m.ID),
 			SetParamJS("region-type", "Predefined region"),
@@ -292,7 +310,7 @@ func (c *Client) fetchSingleCeilVisChart(
 			SetParamJS("variable", variable),
 			SetParamJS("threshold", threshStr),
 			SetParamJS("statistic", stat),
-			SetParamJS("curve-dates", sfcDates),
+			SetDateRangeJS(dateParam, sfcDates),
 		}
 		if plotType == "Dieoff" {
 			params = append(params, SetParamJS("dieoff-type", "Dieoff"))
@@ -310,5 +328,10 @@ func (c *Client) fetchSingleCeilVisChart(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	if plotType == "TimeSeries" {
+		if err := c.SetTimeSeriesDates(tabCtx, sfcDates); err != nil {
+			return err
+		}
+	}
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, plotType != "TimeSeries")
 }

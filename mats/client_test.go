@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,5 +180,128 @@ func TestCooldownAndRestartCanceled(t *testing.T) {
 	}
 	if elapsed > 100*time.Millisecond {
 		t.Fatalf("CooldownAndRestart took too long (%v) on canceled context", elapsed)
+	}
+}
+
+func TestRetryFetchAbortsImmediatelyOnErrNoData(t *testing.T) {
+	c := NewClient(nil)
+	c.SetLogger(func(string) {})
+
+	attempts := 0
+	err := c.RetryFetch(context.Background(), "nodata-test", 3, time.Second, func() error {
+		attempts++
+		return fmt.Errorf("%w: empty intersection", ErrNoData)
+	})
+	if !errors.Is(err, ErrNoData) {
+		t.Fatalf("expected ErrNoData, got %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected 1 attempt for ErrNoData, got %d", attempts)
+	}
+}
+
+func TestParseMATSDateRange(t *testing.T) {
+	start, end, ok := parseMATSDateRange("12/16/2025 10:00 - 12/25/2025 12:00")
+	if !ok {
+		t.Fatalf("expected valid date range to parse")
+	}
+	if start.Year() != 2025 || start.Month() != 12 || start.Day() != 16 || start.Hour() != 10 {
+		t.Fatalf("unexpected start: %v", start)
+	}
+	if end.Year() != 2025 || end.Month() != 12 || end.Day() != 25 || end.Hour() != 12 {
+		t.Fatalf("unexpected end: %v", end)
+	}
+
+	if _, _, ok := parseMATSDateRange("invalid"); ok {
+		t.Fatalf("expected invalid range to return ok=false")
+	}
+}
+
+func TestSetDateRangeJS(t *testing.T) {
+	js := SetDateRangeJS("dates", "12/16/2025 10:00 - 12/25/2025 12:00")
+	if !strings.Contains(js, "getInputElementForParamName('dates')") {
+		t.Fatalf("expected JS to target dates parameter, got: %s", js)
+	}
+	if !strings.Contains(js, "apply.daterangepicker") {
+		t.Fatalf("expected JS to sync daterangepicker, got: %s", js)
+	}
+}
+
+func TestFetchChartWithModelsSkipsEmptyModel(t *testing.T) {
+	c := NewClient(nil)
+	c.SetLogger(func(string) {})
+
+	models := []Model{
+		{ID: "RRFS_A", Name: "RRFS_A"},
+		{ID: "HRRR_OPS", Name: "HRRR_OPS"},
+		{ID: "Dec16_26", Name: "Dec16_26"},
+	}
+
+	t.Run("drops empty model and plots remaining pair", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "ua_ts_12h.png")
+		var finalModels []string
+		err := c.fetchChartWithModels(context.Background(), "ua_ts_12h.png", outPath, "TEST", models, func(active []Model, targetPath string) error {
+			for _, m := range active {
+				if m.ID == "RRFS_A" {
+					return ErrNoData
+				}
+			}
+			finalModels = nil
+			for _, m := range active {
+				finalModels = append(finalModels, m.ID)
+			}
+			return os.WriteFile(targetPath, []byte(strings.Repeat("pngdata-", 200)), 0o644)
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(finalModels) != 2 || finalModels[0] != "HRRR_OPS" || finalModels[1] != "Dec16_26" {
+			t.Fatalf("expected [HRRR_OPS Dec16_26], got %v", finalModels)
+		}
+		if !isFileValid(outPath) {
+			t.Fatalf("expected output PNG to exist at %s", outPath)
+		}
+	})
+
+	t.Run("renames single valid model probe output", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "ua_ts_48h.png")
+		payload := strings.Repeat("single-png-", 200)
+		err := c.fetchChartWithModels(context.Background(), "ua_ts_48h.png", outPath, "TEST", models, func(active []Model, targetPath string) error {
+			for _, m := range active {
+				if m.ID != "Dec16_26" {
+					return ErrNoData
+				}
+			}
+			return os.WriteFile(targetPath, []byte(payload), 0o644)
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		data, readErr := os.ReadFile(outPath)
+		if readErr != nil || string(data) != payload {
+			t.Fatalf("expected %d-byte payload at %s, got %d bytes (err=%v)", len(payload), outPath, len(data), readErr)
+		}
+	})
+
+	t.Run("all models empty leaves slot empty", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "ua_empty.png")
+		err := c.fetchChartWithModels(context.Background(), "ua_empty.png", outPath, "TEST", models, func(active []Model, targetPath string) error {
+			return ErrNoData
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no PNG file when all models return ErrNoData")
+		}
+	})
+}
+
+func TestPlotButtonSelector(t *testing.T) {
+	if got := plotButtonSelector(true); got != "#plotMatched" {
+		t.Fatalf("expected #plotMatched for matched=true, got %q", got)
+	}
+	if got := plotButtonSelector(false); got != "#plotUnmatched" {
+		t.Fatalf("expected #plotUnmatched for matched=false, got %q", got)
 	}
 }

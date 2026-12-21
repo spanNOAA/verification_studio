@@ -19,6 +19,8 @@ import (
 var (
 	ErrRateLimited  = errors.New("rate limited by Cloudflare/gateway")
 	ErrPageNotFound = errors.New("page returned HTTP 404 Not Found")
+	ErrNoData       = errors.New("no verification data rendered for selected curves")
+	ErrAuthRequired = errors.New("MATS authentication required (sign in via NOAA Entra ID or email OTP)")
 )
 
 // Client handles automated interaction with NOAA GSL MATS web applications.
@@ -77,32 +79,17 @@ func isCanceled(ctx context.Context, err error) bool {
 }
 
 // OpenMATSPage navigates to a MATS page and verifies the UI initializes cleanly.
-// It fails fast if the page returns HTTP 404, hangs, or encounters a Cloudflare challenge.
+// It fails fast if the page requires authentication, returns HTTP 404, hangs, or encounters a Cloudflare challenge.
 func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 	if err := chromedp.Do(ctx, chromedp.Navigate(pageURL)); err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
 		}
 		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "deadline exceeded") {
-			return fmt.Errorf("%w: failed to navigate to %s: %v", ErrRateLimited, pageURL, err)
+			return fmt.Errorf("%w: failed to navigate to %s: %v", ErrRateLimited, SanitizeURLForLog(pageURL), err)
 		}
-		return fmt.Errorf("failed to navigate to %s: %w", pageURL, err)
+		return fmt.Errorf("failed to navigate to %s: %w", SanitizeURLForLog(pageURL), err)
 	}
-
-	checkScript := `(() => {
-		if (document.querySelector("#plotTypes-selector")) {
-			return "ready";
-		}
-		const bodyText = (document.body ? document.body.innerText : "") || "";
-		const title = document.title || "";
-		if (bodyText.includes("404 page not found") || title.includes("404 Not Found") || bodyText.includes("404 Not Found")) {
-			return "404";
-		}
-		if (title.includes("Just a moment...") || title.includes("Attention Required!") || bodyText.includes("Cloudflare")) {
-			return "cloudflare";
-		}
-		return "loading";
-	})()`
 
 	start := time.Now()
 	for {
@@ -115,11 +102,17 @@ func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 		default:
 		}
 
-		status, err := chromedp.Run(ctx, chromedp.Evaluate[string](checkScript))
+		status, err := chromedp.Run(ctx, chromedp.Evaluate[string](matsPageStateScript))
 		if err == nil {
 			switch status {
 			case "ready":
 				return nil
+			case "auth_required":
+				curURL, _ := chromedp.Run(ctx, chromedp.Evaluate[string](`window.location ? window.location.href : ""`))
+				if sanitized := SanitizeURLForLog(curURL); sanitized != "" {
+					return fmt.Errorf("%w (redirected to %s)", ErrAuthRequired, sanitized)
+				}
+				return ErrAuthRequired
 			case "404":
 				return ErrPageNotFound
 			case "cloudflare":
@@ -142,7 +135,7 @@ func (c *Client) OpenMATSPage(ctx context.Context, pageURL string) error {
 }
 
 func isRateLimited(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrAuthRequired) {
 		return false
 	}
 	if errors.Is(err, ErrRateLimited) {
@@ -224,8 +217,8 @@ func (c *Client) RetryFetch(ctx context.Context, tag string, maxAttempts int, ba
 		if isCanceled(ctx, err) {
 			return context.Canceled
 		}
-		if errors.Is(err, ErrPageNotFound) {
-			// Permanent 404, no need to retry
+		if errors.Is(err, ErrPageNotFound) || errors.Is(err, ErrNoData) || errors.Is(err, ErrAuthRequired) {
+			// Permanent 404, confirmed empty dataset, or auth wall: abort immediately
 			return err
 		}
 		if attempt < maxAttempts {
@@ -248,12 +241,21 @@ func (c *Client) RetryFetch(ctx context.Context, tag string, maxAttempts int, ba
 	return err
 }
 
-// fetchWithGuard executes a retryable plot fetch with pre-check cancellation and uniform warning handling.
-func (c *Client) fetchWithGuard(ctx context.Context, fn, outPath, warnPrefix string, fetchFn func() error) error {
+// fetchChartWithModels runs a multi-model chart fetch and, when MATS returns ErrNoData
+// for the combined multi-model query, probes each model individually so models with
+// missing data in the requested period/lead are skipped while valid ones still plot.
+func (c *Client) fetchChartWithModels(
+	ctx context.Context,
+	fn, outPath, warnPrefix string,
+	models []Model,
+	fetchFn func(active []Model, targetPath string) error,
+) error {
 	if err := sleepContext(ctx, 300*time.Millisecond); err != nil {
 		return err
 	}
-	err := c.RetryFetch(ctx, fn, 2, 2*time.Second, fetchFn)
+	err := c.RetryFetch(ctx, fn, 2, 2*time.Second, func() error {
+		return fetchFn(models, outPath)
+	})
 	if err == nil {
 		return nil
 	}
@@ -261,35 +263,142 @@ func (c *Client) fetchWithGuard(ctx context.Context, fn, outPath, warnPrefix str
 	if isCanceled(ctx, err) {
 		return context.Canceled
 	}
-	c.Log("  [%s] Failed to fetch %s: %v. Slot left empty.\n", warnPrefix, fn, err)
+	if errors.Is(err, ErrAuthRequired) {
+		return err
+	}
+	if !errors.Is(err, ErrNoData) || len(models) <= 1 {
+		c.Log("  [%s] Failed to fetch %s: %v. Slot left empty.\n", warnPrefix, fn, err)
+		return nil
+	}
+
+	c.Log("  [%s] %s returned no data across %d models (%v). Probing individual models...\n", warnPrefix, fn, len(models), err)
+	var kept []Model
+	var probePaths []string
+	cleanupProbes := func() {
+		for _, p := range probePaths {
+			_ = os.Remove(p)
+		}
+	}
+	defer cleanupProbes()
+
+	for i, m := range models {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tmpProbe := fmt.Sprintf("%s.probe.%d.%d", outPath, i, time.Now().UnixNano())
+		probePaths = append(probePaths, tmpProbe)
+
+		probeErr := c.RetryFetch(ctx, fmt.Sprintf("%s[%s]", fn, m.Name), 1, 0, func() error {
+			return fetchFn([]Model{m}, tmpProbe)
+		})
+		if probeErr == nil && isFileValid(tmpProbe) {
+			kept = append(kept, m)
+			continue
+		}
+		_ = os.Remove(tmpProbe)
+		if isCanceled(ctx, probeErr) {
+			return context.Canceled
+		}
+		if errors.Is(probeErr, ErrAuthRequired) {
+			return probeErr
+		}
+		c.Log("  [%s] Model %s (%s) has no data for %s; skipping.\n", warnPrefix, m.Name, m.ID, fn)
+	}
+
+	if len(kept) == 0 {
+		c.Log("  [%s] No verification data available for any model on %s. Slot left empty.\n", warnPrefix, fn)
+		return nil
+	}
+	if len(kept) == 1 {
+		for i, m := range models {
+			if m.ID == kept[0].ID {
+				if err := os.Rename(probePaths[i], outPath); err == nil {
+					c.Log("  [%s] Rendered %s with available model %s only.\n", warnPrefix, fn, kept[0].Name)
+					return nil
+				}
+				break
+			}
+		}
+	}
+
+	cleanupProbes()
+	matchedErr := c.RetryFetch(ctx, fn, 2, 2*time.Second, func() error {
+		return fetchFn(kept, outPath)
+	})
+	if matchedErr == nil {
+		return nil
+	}
+	_ = os.Remove(outPath)
+	if isCanceled(ctx, matchedErr) {
+		return context.Canceled
+	}
+	if errors.Is(matchedErr, ErrAuthRequired) {
+		return matchedErr
+	}
+	c.Log("  [%s] Failed to fetch %s with remaining models (%d): %v. Slot left empty.\n", warnPrefix, fn, len(kept), matchedErr)
 	return nil
 }
 
-// plotAndExportStyledChart triggers MATS plotting, waits for the Plotly canvas, and exports the PNG.
-func (c *Client) plotAndExportStyledChart(tabCtx context.Context, outPath string, colorMap map[string]string, models []Model, width, height int) error {
-	if err := chromedp.Do(tabCtx, chromedp.Click("#plotMatched")); err != nil {
+func plotButtonSelector(matched bool) string {
+	if matched {
+		return "#plotMatched"
+	}
+	return "#plotUnmatched"
+}
+
+// plotAndExportStyledChart triggers MATS plotting (matched for Dieoff/Profile, unmatched for TimeSeries),
+// waits for the Plotly canvas, and exports the PNG.
+func (c *Client) plotAndExportStyledChart(tabCtx context.Context, outPath string, colorMap map[string]string, models []Model, width, height int, matched bool) error {
+	btn := plotButtonSelector(matched)
+	if err := chromedp.Do(tabCtx, chromedp.Click(btn)); err != nil {
 		if isCanceled(tabCtx, err) {
 			return context.Canceled
 		}
-		return fmt.Errorf("failed to click plotMatched: %w", err)
+		return fmt.Errorf("failed to click %s: %w", btn, err)
 	}
 
 	waitPlotScript := `(() => {
+		const modal = document.querySelector('#infoModal.show .modal-body, #errorModal.show .modal-body');
+		if (modal) {
+			const txt = (modal.innerText || '').replace(/\s+/g, ' ').trim();
+			if (txt) return 'modal:' + txt;
+		}
 		const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
 		const gd = plots.find(el => el.offsetWidth > 200 && el.offsetHeight > 200);
-		return Boolean(gd && gd.data && gd.data.length > 0);
+		if (!gd || !gd.data || gd.data.length === 0) return 'loading';
+		const hasPoints = gd.data.some(t => {
+			if (!t || t.name === 'x = 0' || t.name === 'y = 0') return false;
+			if (!Array.isArray(t.x) || t.x.length === 0) return false;
+			if (!Array.isArray(t.y) || t.y.length === 0) return false;
+			return t.x.some(v => v !== null && v !== undefined) && t.y.some(v => v !== null && v !== undefined);
+		});
+		return hasPoints ? 'ready' : 'empty';
 	})()`
 
 	start := time.Now()
 	rendered := false
+	emptyPolls := 0
 	for time.Since(start) < 20*time.Second {
-		ready, err := chromedp.Run(tabCtx, chromedp.Evaluate[bool](waitPlotScript))
+		state, err := chromedp.Run(tabCtx, chromedp.Evaluate[string](waitPlotScript))
 		if err != nil && isCanceled(tabCtx, err) {
 			return context.Canceled
 		}
-		if ready {
-			rendered = true
-			break
+		if err == nil {
+			if state == "ready" {
+				rendered = true
+				break
+			}
+			if strings.HasPrefix(state, "modal:") {
+				return fmt.Errorf("%w: MATS reported %q", ErrNoData, strings.TrimPrefix(state, "modal:"))
+			}
+			if state == "empty" {
+				emptyPolls++
+				if emptyPolls >= 3 {
+					return fmt.Errorf("%w: Plotly canvas rendered with no curve data points (x.length == 0)", ErrNoData)
+				}
+			} else {
+				emptyPolls = 0
+			}
 		}
 		if err := sleepContext(tabCtx, 500*time.Millisecond); err != nil {
 			return err
@@ -306,80 +415,102 @@ func (c *Client) plotAndExportStyledChart(tabCtx context.Context, outPath string
 	return c.ExportStyledChart(tabCtx, outPath, colorMap, models, width, height)
 }
 
-// CheckAvailableModels navigates to a MATS page and verifies which models exist in the data-source dropdown.
+// CheckAvailableModels navigates to a MATS page and verifies which models exist in the data-source dropdown
+// and (when opts.Dates is provided) skips models whose MATS date coverage has no overlap with the requested window.
 func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, models []Model, opts ...CheckOptions) ([]Model, error) {
 	var valid []Model
 	err := c.RetryFetch(ctx, pageURL+" precheck", 2, 2*time.Second, func() error {
-		tabCtx, cancel := c.session.NewTab(45 * time.Second)
+		tabCtx, cancel := c.session.NewTab(60 * time.Second)
 		defer cancel()
-
-		if err := c.OpenMATSPage(tabCtx, pageURL); err != nil {
-			return err
-		}
-
-		if err := sleepContext(tabCtx, 1500*time.Millisecond); err != nil {
-			return err
-		}
 
 		var opt CheckOptions
 		if len(opts) > 0 {
 			opt = opts[0]
 		}
 
-		if opt.Database != "" {
-			_ = chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](fmt.Sprintf(`(() => {
-				if (window.matsParamUtils) {
-					matsParamUtils.setInputValueForParamAndTriggerChange('database', '%s');
-				}
-			})()`, opt.Database)))
-			if err := sleepContext(tabCtx, 1000*time.Millisecond); err != nil {
+		applyPageOpts := func() error {
+			if err := c.OpenMATSPage(tabCtx, pageURL); err != nil {
 				return err
 			}
+			if err := sleepContext(tabCtx, 1200*time.Millisecond); err != nil {
+				return err
+			}
+			if opt.Database != "" {
+				_ = chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](fmt.Sprintf(`(() => {
+					if (window.matsParamUtils) {
+						matsParamUtils.setInputValueForParamAndTriggerChange('database', '%s');
+					}
+				})()`, strings.ReplaceAll(opt.Database, "'", "\\'"))))
+				if err := sleepContext(tabCtx, 900*time.Millisecond); err != nil {
+					return err
+				}
+			}
+			if opt.Variable != "" {
+				_ = chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](fmt.Sprintf(`(() => {
+					if (window.matsParamUtils) {
+						matsParamUtils.setInputValueForParamAndTriggerChange('variable', '%s');
+					}
+				})()`, strings.ReplaceAll(opt.Variable, "'", "\\'"))))
+				if err := sleepContext(tabCtx, 900*time.Millisecond); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 
-		if opt.Variable != "" {
-			_ = chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](fmt.Sprintf(`(() => {
-				if (window.matsParamUtils) {
-					matsParamUtils.setInputValueForParamAndTriggerChange('variable', '%s');
-				}
-			})()`, opt.Variable)))
-			if err := sleepContext(tabCtx, 1000*time.Millisecond); err != nil {
-				return err
-			}
+		if err := applyPageOpts(); err != nil {
+			return err
 		}
 
 		script := `(() => {
 			const sel = document.getElementById('data-source') || document.querySelector('select[name="data-source"]');
-			if (!sel) return JSON.stringify([]);
+			if (!sel) return JSON.stringify({options: [], dates: null});
 			const opts = Array.from(sel.options).map(o => o.value || o.text);
-			return JSON.stringify(opts);
+			let datesMap = null;
+			try {
+				const ds = window.matsParamUtils && matsParamUtils.getParameterForName('data-source');
+				if (ds && ds.dates && typeof ds.dates === 'object') {
+					datesMap = ds.dates;
+				}
+			} catch (e) {}
+			return JSON.stringify({options: opts, dates: datesMap});
 		})()`
 
-		optionsJSON, err := chromedp.Run(tabCtx, chromedp.Evaluate[string](script))
+		metaJSON, err := chromedp.Run(tabCtx, chromedp.Evaluate[string](script))
 		if err != nil {
 			return fmt.Errorf("failed to retrieve available models: %w", err)
 		}
 
-		var available []string
-		if err := json.Unmarshal([]byte(optionsJSON), &available); err != nil {
+		var meta struct {
+			Options []string `json:"options"`
+			Dates   map[string]struct {
+				MinDate string `json:"minDate"`
+				MaxDate string `json:"maxDate"`
+			} `json:"dates"`
+		}
+		if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
 			return fmt.Errorf("failed to parse available options: %w", err)
 		}
 
-		availMap := make(map[string]bool)
-		for _, a := range available {
-			availMap[strings.TrimSpace(a)] = true
+		availMap := make(map[string]string)
+		for _, a := range meta.Options {
+			trimmed := strings.TrimSpace(a)
+			if trimmed != "" {
+				availMap[trimmed] = trimmed
+			}
 		}
 
-		valid = nil
+		var candidates []Model
 		for _, m := range models {
-			if availMap[m.ID] || availMap[m.Name] {
-				valid = append(valid, m)
+			if _, ok := availMap[m.ID]; ok {
+				candidates = append(candidates, m)
+			} else if _, ok := availMap[m.Name]; ok {
+				candidates = append(candidates, m)
 			} else {
-				// Check case-insensitive
 				found := false
 				for a := range availMap {
 					if strings.EqualFold(a, m.ID) || strings.EqualFold(a, m.Name) {
-						valid = append(valid, m)
+						candidates = append(candidates, m)
 						found = true
 						break
 					}
@@ -388,6 +519,57 @@ func (c *Client) CheckAvailableModels(ctx context.Context, pageURL string, model
 					c.Log("  [NOTICE] Model %s (%s) not found in MATS database at %s. Skipping.\n", m.Name, m.ID, pageURL)
 				}
 			}
+		}
+
+		valid = nil
+		reqStart, reqEnd, hasReqRange := parseMATSDateRange(opt.Dates)
+		if !hasReqRange || len(candidates) == 0 {
+			valid = candidates
+			return nil
+		}
+
+		if len(meta.Dates) > 0 {
+			for _, m := range candidates {
+				if r, ok := meta.Dates[m.ID]; ok && r.MinDate != "" && r.MaxDate != "" {
+					minT, errMin := parseMATSTimestamp(r.MinDate)
+					maxT, errMax := parseMATSTimestamp(r.MaxDate)
+					if errMin == nil && errMax == nil && (reqEnd.Before(minT) || reqStart.After(maxT)) {
+						c.Log("  [NOTICE] Model %s (%s) has no data in [%s] (MATS range: %s - %s) at %s. Skipping.\n",
+							m.Name, m.ID, opt.Dates, r.MinDate, r.MaxDate, pageURL)
+						continue
+					}
+				}
+				valid = append(valid, m)
+			}
+			return nil
+		}
+
+		// Pages like upperair/radar/ceil-vis do not pre-populate ds.dates; probe maxDate via data-source selection.
+		needsReset := false
+		for _, m := range candidates {
+			if needsReset {
+				if err := applyPageOpts(); err != nil {
+					return err
+				}
+				needsReset = false
+			}
+			_ = chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](SetParamJS("data-source", m.ID)))
+			if err := sleepContext(tabCtx, 700*time.Millisecond); err != nil {
+				return err
+			}
+			curRange, evalErr := chromedp.Run(tabCtx, chromedp.Evaluate[string](`(() => {
+				const el = document.getElementById('curve-dates-dateRange') || document.getElementById('dates-dateRange');
+				return el ? el.value : '';
+			})()`))
+			if evalErr == nil {
+				if _, maxT, ok := parseMATSDateRange(curRange); ok && reqStart.After(maxT) {
+					c.Log("  [NOTICE] Model %s (%s) has no data in [%s] (MATS latest window: %s) at %s. Skipping.\n",
+						m.Name, m.ID, opt.Dates, curRange, pageURL)
+					needsReset = true
+					continue
+				}
+			}
+			valid = append(valid, m)
 		}
 
 		return nil
@@ -589,4 +771,60 @@ func (c *Client) ExportStyledChart(ctx context.Context, outPath string, colorMap
 func SetParamJS(key, value string) string {
 	escapedVal := strings.ReplaceAll(value, "'", "\\'")
 	return fmt.Sprintf("matsParamUtils.setInputValueForParamAndTriggerChange('%s', '%s');", key, escapedVal)
+}
+
+// SetDateRangeJS generates JavaScript that updates both the MATS parameter value and its daterangepicker widget.
+func SetDateRangeJS(paramName, dateRange string) string {
+	escapedParam := strings.ReplaceAll(paramName, "'", "\\'")
+	escapedVal := strings.ReplaceAll(dateRange, "'", "\\'")
+	return fmt.Sprintf(`(() => {
+		const elem = matsParamUtils.getInputElementForParamName ? matsParamUtils.getInputElementForParamName('%s') : null;
+		const drp = elem && window.$ ? $(elem).data('daterangepicker') : null;
+		const parts = '%s'.split(' - ');
+		if (drp && parts.length === 2) {
+			drp.setStartDate(parts[0].trim());
+			drp.setEndDate(parts[1].trim());
+		}
+		matsParamUtils.setInputValueForParamAndTriggerChange('%s', '%s');
+		if (drp && elem && window.$) {
+			$(elem).val('%s').trigger('apply.daterangepicker', drp).trigger('change');
+		}
+	})();`, escapedParam, escapedVal, escapedParam, escapedVal, escapedVal)
+}
+
+// SetTimeSeriesDates applies the global TimeSeries `dates` parameter after any async data-source callbacks settle.
+func (c *Client) SetTimeSeriesDates(tabCtx context.Context, dates string) error {
+	if strings.TrimSpace(dates) == "" {
+		return nil
+	}
+	if err := sleepContext(tabCtx, 350*time.Millisecond); err != nil {
+		return err
+	}
+	if err := chromedp.Do(tabCtx, chromedp.Evaluate[chromedp.Void](SetDateRangeJS("dates", dates))); err != nil {
+		return err
+	}
+	return sleepContext(tabCtx, 150*time.Millisecond)
+}
+
+func parseMATSTimestamp(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{"01/02/2006 15:04", "01/02/2006"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized MATS timestamp %q", raw)
+}
+
+func parseMATSDateRange(dateRange string) (time.Time, time.Time, bool) {
+	parts := strings.Split(strings.TrimSpace(dateRange), " - ")
+	if len(parts) != 2 {
+		return time.Time{}, time.Time{}, false
+	}
+	start, errStart := parseMATSTimestamp(parts[0])
+	end, errEnd := parseMATSTimestamp(parts[1])
+	if errStart != nil || errEnd != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return start, end, true
 }

@@ -1,24 +1,32 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"verification_studio/browser"
 	"verification_studio/hpc"
+	"verification_studio/mats"
 )
 
 func printUsage() {
 	fmt.Print(`==================================================================
- NOAA GSL Verification Studio v2.0.0-beta4-rc1 (Pure Go Universal Edition)
+ NOAA GSL Verification Studio v2.0.0-release (Pure Go Universal Edition)
 ==================================================================
 A native, lightweight numerical weather prediction model verification
 and presentation generator suite.
 
 Usage:
   verification_studio                  Launch native macOS desktop GUI
+  verification_studio mats-auth        Sign in to MATS (NOAA Entra ID / Email OTP)
+  verification_studio mats-auth --status  Check saved MATS authentication status
+  verification_studio mats-auth --logout  Clear saved MATS authentication session
   verification_studio hpc-run <args>   Run built-in hardened NOAA HPC read-only tool
   verification_studio hpc-auth <clstr> Authenticate (PIN + YubiKey) for target cluster
   verification_studio --help           Show this help message
@@ -43,7 +51,10 @@ func runCLI(args []string) bool {
 		return false
 	}
 
-	// 2. Subcommands for NOAA HPC read-only operations
+	// 2. Subcommands for MATS authentication and NOAA HPC read-only operations
+	if firstArg == "mats-auth" {
+		return runMATSAuth(args[2:])
+	}
 	if firstArg == "hpc-auth" {
 		return runHPCAuth(args[2:])
 	}
@@ -60,7 +71,7 @@ func runCLI(args []string) bool {
 	}
 
 	if firstArg == "--version" || firstArg == "-v" || firstArg == "version" {
-		fmt.Println("NOAA GSL Verification Studio v2.0.0-beta4-rc1 (Pure Go Universal Edition)")
+		fmt.Println("NOAA GSL Verification Studio v2.0.0-release (Pure Go Universal Edition)")
 		os.Exit(0)
 	}
 
@@ -104,6 +115,51 @@ Security Boundary:
   Arbitrary remote command execution, upload, delete, file modification,
   and job submission are permanently disabled by the read-only daemon.
 `)
+}
+
+func runMATSAuth(args []string) bool {
+	if len(args) > 0 {
+		switch args[0] {
+		case "--status", "status":
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			authed, detail, err := mats.CheckStoredAuthStatus(ctx, true, "")
+			if authed {
+				fmt.Printf("[OK] %s\n", detail)
+				os.Exit(0)
+			}
+			if errors.Is(err, mats.ErrAuthRequired) {
+				fmt.Printf("[LOGIN REQUIRED] %s\n", detail)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "[ERROR] %s\n", detail)
+			os.Exit(1)
+		case "--logout", "logout", "--clear":
+			if err := browser.ClearMATSProfile(""); err != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("[OK] Saved MATS browser session cleared.")
+			os.Exit(0)
+		case "--help", "-h", "help":
+			fmt.Print(`Usage:
+  verification_studio mats-auth           Open visible browser to sign in to MATS (Entra ID / Email OTP)
+  verification_studio mats-auth --status  Check whether saved MATS session is currently valid
+  verification_studio mats-auth --logout  Clear saved MATS authentication session
+`)
+			os.Exit(0)
+		}
+	}
+
+	if err := mats.InteractiveLogin(context.Background(), mats.DefaultMATSAuthURL, "", func(msg string) {
+		fmt.Printf("[MATS AUTH] %s\n", msg)
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("[OK] MATS authentication completed and session saved.")
+	os.Exit(0)
+	return true
 }
 
 func runHPCAuth(args []string) bool {

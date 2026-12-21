@@ -30,10 +30,11 @@ type Request struct {
 	RadarDates   string          `json:"radar_dates"`
 	CeilVisDates string          `json:"ceilvis_dates"`
 	Regions      []string        `json:"regions"`
-	SkipFetch    bool            `json:"skip_fetch"`
-	ForceFetch   bool            `json:"force_fetch"`
-	IncludeCref  bool            `json:"include_cref"`
-	RadarCases   json.RawMessage `json:"radar_cases"`
+	SkipFetch         bool            `json:"skip_fetch"`
+	ForceFetch        bool            `json:"force_fetch"`
+	IncludeCref       bool            `json:"include_cref"`
+	UseVisibleBrowser bool            `json:"use_visible_browser"`
+	RadarCases        json.RawMessage `json:"radar_cases"`
 	SfcLeads     []string        `json:"sfc_leads"`
 	UaLeads      []string        `json:"ua_leads"`
 	UaTSLeads    []string        `json:"ua_ts_leads"`
@@ -269,16 +270,9 @@ func Run(ctx context.Context, req Request, logFn func(string)) error {
 	}
 	log("\n")
 
-	// Setup directories
+	// Setup directories (matsDir cache invalidation is deferred until MATS auth preflight succeeds)
 	matsDir := filepath.Join(req.OutputDir, "mats")
 	crefDir := filepath.Join(req.OutputDir, "cref")
-	if req.ForceFetch && !req.SkipFetch {
-		log("[FORCE REFRESH] 🔄 Force refresh enabled: invalidating all cached charts to ensure clean, fresh evaluation...\n")
-		_ = os.RemoveAll(matsDir)
-		if req.IncludeCref {
-			_ = os.RemoveAll(crefDir)
-		}
-	}
 	if err := os.MkdirAll(matsDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create mats directory: %w", err)
 	}
@@ -296,11 +290,29 @@ func Run(ctx context.Context, req Request, logFn func(string)) error {
 	radarCases := ParseRadarCases(req.RadarCases)
 	hasRadarCases := req.IncludeCref && len(radarCases) > 0
 
-	// 1. Launch Headless Browser Session
-	log(">>> Initializing host Chromium browser session...\n")
-	session, err := browser.NewSession(ctx, true)
+	// 1. Launch Chromium Browser Session backed by dedicated MATS profile
+	modeLabel := "headless"
+	var browserInfo *browser.BrowserInfo
+	if req.UseVisibleBrowser {
+		modeLabel = "visible"
+		fb, fbErr := browser.FindFullBrowser()
+		if fbErr != nil {
+			return fbErr
+		}
+		browserInfo = fb
+	}
+	matsProfileDir, profileErr := browser.MATSProfileDir()
+	if profileErr != nil {
+		return fmt.Errorf("failed to prepare MATS browser profile: %w", profileErr)
+	}
+	log(">>> Initializing host Chromium browser session (%s, profile: %s)...\n", modeLabel, matsProfileDir)
+	session, err := browser.NewSessionWithOptions(ctx, browser.SessionOptions{
+		Headless:    !req.UseVisibleBrowser,
+		UserDataDir: matsProfileDir,
+		BrowserInfo: browserInfo,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to launch headless browser: %w", err)
+		return fmt.Errorf("failed to launch browser: %w", err)
 	}
 	defer session.Close()
 	log("  Browser running: %s\n\n", session.Path())
@@ -366,16 +378,51 @@ func Run(ctx context.Context, req Request, logFn func(string)) error {
 			return nil
 		}
 
-		runMATSStage := func(stageName, progressTitle, logTitle, errTag string, fn func() error) error {
-			if err := isolateBrowser(stageName); err != nil {
-				return err
+		// Preflight check MATS authentication before deleting any cached plots or requesting HPC MFA.
+		log(">>> Verifying MATS authentication session...\n")
+		authed, statusMsg, authErr := matsClient.CheckAuthStatus(ctx)
+		if authErr != nil {
+			if checkCanceled(authErr) {
+				return context.Canceled
 			}
+			if errors.Is(authErr, mats.ErrAuthRequired) {
+				log("  [MATS AUTH REQUIRED] %s\n", statusMsg)
+				log("  [ACTION] Click 'Sign In to MATS' in the app (or run 'verification_studio mats-auth') to sign in with NOAA Entra ID or Email OTP, then retry.\n")
+				return authErr
+			}
+			log("  [MATS AUTH WARNING] Preflight check returned: %s. Proceeding with caution...\n", statusMsg)
+		} else if authed {
+			log("  [MATS AUTH OK] %s\n\n", statusMsg)
+		}
+
+		// Invalidate cache only after auth preflight passes so unauthenticated runs never destroy cached plots.
+		if req.ForceFetch {
+			log("[FORCE REFRESH] 🔄 Force refresh enabled: invalidating all cached charts to ensure clean, fresh evaluation...\n")
+			_ = os.RemoveAll(matsDir)
+			if err := os.MkdirAll(matsDir, 0o755); err != nil {
+				return fmt.Errorf("failed to recreate mats directory: %w", err)
+			}
+			if req.IncludeCref {
+				_ = os.RemoveAll(crefDir)
+				if err := os.MkdirAll(crefDir, 0o755); err != nil {
+					return fmt.Errorf("failed to recreate cref directory: %w", err)
+				}
+			}
+		}
+
+		runMATSStage := func(stageName, progressTitle, logTitle, errTag string, fn func() error) error {
+			// Reuse the single authenticated Chromium session across MATS stages (each chart runs in an isolated tab)
+			// so session-only SSO / Cloudflare Access cookies are preserved between stages.
 			stageIdx++
 			log("\n>>> [%d/%d] %s...\n", stageIdx, totalStages, logTitle)
 			reportProgress(stageIdx, 0, progressTitle)
 			if err := fn(); err != nil {
 				if checkCanceled(err) {
 					return context.Canceled
+				}
+				if errors.Is(err, mats.ErrAuthRequired) {
+					log("  [MATS AUTH REQUIRED] Session expired during %s. Stopping remaining MATS stages and preserving cached files.\n", stageName)
+					return err
 				}
 				log("  [%s] %v\n", errTag, err)
 			}

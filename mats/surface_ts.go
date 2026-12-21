@@ -2,6 +2,7 @@ package mats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -83,10 +84,15 @@ func (c *Client) FetchSurfaceTimeSeries(
 		regions = []string{"all"}
 	}
 
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/surface", models)
+	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/surface", models, CheckOptions{
+		Dates: sfcDates,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [SURFACE TS WARNING] Failed to connect to MATS Surface: %v. Gracefully skipping.\n", err)
 		return nil
@@ -131,8 +137,8 @@ func (c *Client) FetchSurfaceTimeSeries(
 				continue
 			}
 
-			if err := c.fetchWithGuard(ctx, fn, outPath, "SURFACE TS WARNING", func() error {
-				return c.fetchSingleSurfaceTimeSeries(validModels, sfcDates, colorMap, regLabel, cfg, outPath)
+			if err := c.fetchChartWithModels(ctx, fn, outPath, "SURFACE TS WARNING", validModels, func(active []Model, targetPath string) error {
+				return c.fetchSingleSurfaceTimeSeries(active, sfcDates, colorMap, regLabel, cfg, targetPath)
 			}); err != nil {
 				return err
 			}
@@ -171,7 +177,7 @@ func (c *Client) fetchSingleSurfaceTimeSeries(
 			SetParamJS("variable", cfg.VarLabel),
 			SetParamJS("forecast-length", cfg.Fhr),
 			SetParamJS("truth", "METAR"),
-			SetParamJS("curve-dates", sfcDates),
+			SetDateRangeJS("dates", sfcDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -184,5 +190,8 @@ func (c *Client) fetchSingleSurfaceTimeSeries(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	if err := c.SetTimeSeriesDates(tabCtx, sfcDates); err != nil {
+		return err
+	}
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, false)
 }

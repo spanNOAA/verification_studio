@@ -2,6 +2,7 @@ package mats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -83,10 +84,15 @@ func (c *Client) FetchUpperAirTimeSeries(
 		regions = []string{"all"}
 	}
 
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
+	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models, CheckOptions{
+		Dates: uaDates,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [UPPER AIR TS WARNING] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
@@ -132,8 +138,8 @@ func (c *Client) FetchUpperAirTimeSeries(
 				continue
 			}
 
-			if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR TS WARNING", func() error {
-				return c.fetchSingleUpperAirTimeSeries(validModels, uaDates, colorMap, regLabel, cfg, outPath)
+			if err := c.fetchChartWithModels(ctx, fn, outPath, "UPPER AIR TS WARNING", validModels, func(active []Model, targetPath string) error {
+				return c.fetchSingleUpperAirTimeSeries(active, uaDates, colorMap, regLabel, cfg, targetPath)
 			}); err != nil {
 				return err
 			}
@@ -174,7 +180,7 @@ func (c *Client) fetchSingleUpperAirTimeSeries(
 			SetParamJS("forecast-length", cfg.Fhr),
 			SetParamJS("top", "1"),
 			SetParamJS("bottom", "1000"),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -187,5 +193,8 @@ func (c *Client) fetchSingleUpperAirTimeSeries(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	if err := c.SetTimeSeriesDates(tabCtx, uaDates); err != nil {
+		return err
+	}
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, false)
 }

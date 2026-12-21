@@ -179,8 +179,82 @@ func isExecutable(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
-// DefaultExecAllocatorOptions returns standard headless allocator flags optimized for MATS Plotly canvas rendering.
+// MATSProfileDir returns the dedicated app-specific Chromium profile directory
+// used to persist legitimate MATS authentication cookies across runs.
+// It creates the directory with owner-only (0700) permissions if it does not exist.
+func MATSProfileDir() (string, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil || homeDir == "" {
+		homeDir = os.Getenv("HOME")
+	}
+	if homeDir == "" {
+		return "", fmt.Errorf("unable to determine user home directory for MATS browser profile")
+	}
+
+	var profileDir string
+	switch runtime.GOOS {
+	case "darwin":
+		profileDir = filepath.Join(homeDir, "Library", "Application Support", "Verification Studio", "mats_profile")
+	case "windows":
+		base := os.Getenv("LocalAppData")
+		if base == "" {
+			if cfg, cfgErr := os.UserConfigDir(); cfgErr == nil && cfg != "" {
+				base = cfg
+			} else {
+				base = homeDir
+			}
+		}
+		profileDir = filepath.Join(base, "Verification Studio", "mats_profile")
+	default:
+		base := os.Getenv("XDG_DATA_HOME")
+		if base == "" {
+			base = filepath.Join(homeDir, ".local", "share")
+		}
+		profileDir = filepath.Join(base, "verification-studio", "mats_profile")
+	}
+
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create MATS browser profile directory: %w", err)
+	}
+	_ = os.Chmod(profileDir, 0o700)
+	return profileDir, nil
+}
+
+// ClearMATSProfile deletes the dedicated MATS browser profile directory to sign out cleanly.
+func ClearMATSProfile(profileDir string) error {
+	if strings.TrimSpace(profileDir) == "" {
+		dir, err := MATSProfileDir()
+		if err != nil {
+			return err
+		}
+		profileDir = dir
+	}
+	if err := os.RemoveAll(profileDir); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to clear MATS browser profile: %w", err)
+	}
+	return nil
+}
+
+// FindFullBrowser discovers a full host Chromium browser capable of displaying a visible
+// interactive login window (excludes portable chrome-headless-shell).
+func FindFullBrowser() (*BrowserInfo, error) {
+	info, err := FindBrowser()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsPortable {
+		return nil, fmt.Errorf("interactive MATS sign-in requires a full Chromium browser (Google Chrome, Microsoft Edge, Brave, or Chromium); only portable %s was found", info.Name)
+	}
+	return info, nil
+}
+
+// DefaultExecAllocatorOptions returns standard allocator flags optimized for MATS Plotly canvas rendering.
 func DefaultExecAllocatorOptions(execPath string, headless bool) []chromedp.ExecAllocatorOption {
+	return ExecAllocatorOptions(execPath, headless, "")
+}
+
+// ExecAllocatorOptions returns Chromium allocator flags with optional persistent user-data-dir support.
+func ExecAllocatorOptions(execPath string, headless bool, userDataDir string) []chromedp.ExecAllocatorOption {
 	opts := append(chromedp.DefaultExecAllocatorOptions[:0],
 		chromedp.ExecPath(execPath),
 		chromedp.NoFirstRun,
@@ -192,6 +266,10 @@ func DefaultExecAllocatorOptions(execPath string, headless bool) []chromedp.Exec
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 		chromedp.UserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"),
 	)
+
+	if strings.TrimSpace(userDataDir) != "" {
+		opts = append(opts, chromedp.UserDataDir(userDataDir))
+	}
 
 	if headless {
 		opts = append(opts, chromedp.Flag("headless", "new"))

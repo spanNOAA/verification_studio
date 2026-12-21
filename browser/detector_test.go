@@ -50,3 +50,41 @@ func TestChromedpLaunch(t *testing.T) {
 		t.Errorf("Expected title 'Example Domain', got %q", title)
 	}
 }
+
+func TestMATSProfileDirAndClear(t *testing.T) {
+	dir, err := MATSProfileDir()
+	if err != nil {
+		t.Fatalf("MATSProfileDir() failed: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("expected profile dir to exist: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("expected profile path to be directory: %s", dir)
+	}
+
+	opts := ExecAllocatorOptions("/bin/true", true, dir)
+	if len(opts) <= len(DefaultExecAllocatorOptions("/bin/true", true)) {
+		t.Fatalf("expected ExecAllocatorOptions with userDataDir to include an extra option")
+	}
+
+	// Test ClearMATSProfile on an isolated temp directory (never touch user's real profile)
+	tmpDir := t.TempDir()
+	if err := ClearMATSProfile(tmpDir); err != nil {
+		t.Fatalf("ClearMATSProfile failed: %v", err)
+	}
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("expected cleared temp profile dir to be removed")
+	}
+}
+
+func TestFindFullBrowser(t *testing.T) {
+	b, err := FindFullBrowser()
+	if err != nil {
+		t.Fatalf("FindFullBrowser() failed: %v", err)
+	}
+	if b.IsPortable {
+		t.Fatalf("expected FindFullBrowser to exclude portable headless shell, got %s", b.Name)
+	}
+}

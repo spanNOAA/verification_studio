@@ -2,6 +2,7 @@ package mats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -37,10 +38,15 @@ func (c *Client) FetchUpperAirDieoff(
 		regions = []string{"all"}
 	}
 
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
+	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models, CheckOptions{
+		Dates: uaDates,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [UPPER AIR NOTICE] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
@@ -76,8 +82,8 @@ func (c *Client) FetchUpperAirDieoff(
 			}
 
 			if forceFetch || !isFileValid(outPath) {
-				if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR WARNING", func() error {
-					return c.fetchSingleUADieoff(validModels, uaDates, colorMap, regLabel, v.MATSLabel, outPath)
+				if err := c.fetchChartWithModels(ctx, fn, outPath, "UPPER AIR WARNING", validModels, func(active []Model, targetPath string) error {
+					return c.fetchSingleUADieoff(active, uaDates, colorMap, regLabel, v.MATSLabel, targetPath)
 				}); err != nil {
 					return err
 				}
@@ -119,7 +125,7 @@ func (c *Client) fetchSingleUADieoff(
 			SetParamJS("statistic", "RMSE"),
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -141,7 +147,7 @@ func (c *Client) fetchSingleUADieoff(
 			SetParamJS("statistic", "Bias (Model - Obs)"),
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -154,7 +160,7 @@ func (c *Client) fetchSingleUADieoff(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, true)
 }
 
 // UAProfileConfig defines vertical profile configurations.
@@ -197,10 +203,15 @@ func (c *Client) FetchUpperAirProfiles(
 		regions = []string{"all"}
 	}
 
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models)
+	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models, CheckOptions{
+		Dates: uaDates,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [UPPER AIR PROFILE NOTICE] Failed to connect to MATS UpperAir: %v. Gracefully skipping.\n", err)
 		return nil
@@ -241,8 +252,8 @@ func (c *Client) FetchUpperAirProfiles(
 			}
 
 			if forceFetch || !isFileValid(outPath) {
-				if err := c.fetchWithGuard(ctx, fn, outPath, "UPPER AIR WARNING", func() error {
-					return c.fetchSingleUAProfile(validModels, uaDates, colorMap, regLabel, cfg, outPath)
+				if err := c.fetchChartWithModels(ctx, fn, outPath, "UPPER AIR WARNING", validModels, func(active []Model, targetPath string) error {
+					return c.fetchSingleUAProfile(active, uaDates, colorMap, regLabel, cfg, targetPath)
 				}); err != nil {
 					return err
 				}
@@ -284,7 +295,7 @@ func (c *Client) fetchSingleUAProfile(
 			SetParamJS("statistic", "RMSE"),
 			SetParamJS("variable", cfg.VarLabel),
 			SetParamJS("forecast-length", cfg.Fhr),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -306,7 +317,7 @@ func (c *Client) fetchSingleUAProfile(
 			SetParamJS("statistic", "Bias (Model - Obs)"),
 			SetParamJS("variable", cfg.VarLabel),
 			SetParamJS("forecast-length", cfg.Fhr),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -319,7 +330,7 @@ func (c *Client) fetchSingleUAProfile(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900, true)
 }
 
 // FetchUpperAirAMDAR queries aircraft AMDAR observations for both Dieoff and Profiles.
@@ -335,10 +346,14 @@ func (c *Client) FetchUpperAirAMDAR(
 ) error {
 	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/upperair", models, CheckOptions{
 		Database: "AMDAR (Traditional)",
+		Dates:    uaDates,
 	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [AMDAR NOTICE] Could not query AMDAR database: %v. Gracefully skipping.\n", err)
 		return nil
@@ -381,8 +396,8 @@ func (c *Client) FetchUpperAirAMDAR(
 		}
 
 		if forceFetch || !isFileValid(outPath) {
-			if err := c.fetchWithGuard(ctx, fn, outPath, "AMDAR WARNING", func() error {
-				return c.fetchSingleAMDARDieoff(validModels, uaDates, colorMap, v.MATSLabel, outPath)
+			if err := c.fetchChartWithModels(ctx, fn, outPath, "AMDAR WARNING", validModels, func(active []Model, targetPath string) error {
+				return c.fetchSingleAMDARDieoff(active, uaDates, colorMap, v.MATSLabel, targetPath)
 			}); err != nil {
 				return err
 			}
@@ -405,8 +420,8 @@ func (c *Client) FetchUpperAirAMDAR(
 		}
 
 		if forceFetch || !isFileValid(outPath) {
-			if err := c.fetchWithGuard(ctx, fn, outPath, "AMDAR WARNING", func() error {
-				return c.fetchSingleAMDARProfile(validModels, uaDates, colorMap, cfg, outPath)
+			if err := c.fetchChartWithModels(ctx, fn, outPath, "AMDAR WARNING", validModels, func(active []Model, targetPath string) error {
+				return c.fetchSingleAMDARProfile(active, uaDates, colorMap, cfg, targetPath)
 			}); err != nil {
 				return err
 			}
@@ -449,7 +464,7 @@ func (c *Client) fetchSingleAMDARDieoff(
 			SetParamJS("statistic", "RMSE"),
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -471,7 +486,7 @@ func (c *Client) fetchSingleAMDARDieoff(
 			SetParamJS("statistic", "Bias (Model - Obs)"),
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -484,7 +499,7 @@ func (c *Client) fetchSingleAMDARDieoff(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, true)
 }
 
 func (c *Client) fetchSingleAMDARProfile(
@@ -518,7 +533,7 @@ func (c *Client) fetchSingleAMDARProfile(
 			SetParamJS("statistic", "RMSE"),
 			SetParamJS("variable", cfg.VarLabel),
 			SetParamJS("forecast-length", cfg.Fhr),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -540,7 +555,7 @@ func (c *Client) fetchSingleAMDARProfile(
 			SetParamJS("statistic", "Bias (Model - Obs)"),
 			SetParamJS("variable", cfg.VarLabel),
 			SetParamJS("forecast-length", cfg.Fhr),
-			SetParamJS("curve-dates", uaDates),
+			SetDateRangeJS("curve-dates", uaDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -553,5 +568,5 @@ func (c *Client) fetchSingleAMDARProfile(
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 900, 900, true)
 }

@@ -67,6 +67,7 @@ type CheckOptions struct {
 	Category string
 	Variable string
 	Database string
+	Dates    string
 }
 
 // Default baseline forecast leads for each meteorological element.

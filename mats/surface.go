@@ -2,6 +2,7 @@ package mats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,10 +39,15 @@ func (c *Client) FetchSurfaceDieoff(
 		regions = []string{"all"}
 	}
 
-	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/surface", models)
+	validModels, err := c.CheckAvailableModels(ctx, "https://gsl.noaa.gov/mats/surface", models, CheckOptions{
+		Dates: sfcDates,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, ErrAuthRequired) {
+			return err
 		}
 		c.Log("  [SURFACE WARNING] Failed to connect to MATS Surface: %v. Gracefully skipping.\n", err)
 		return nil
@@ -81,8 +87,8 @@ func (c *Client) FetchSurfaceDieoff(
 				continue
 			}
 
-			if err := c.fetchWithGuard(ctx, fn, outPath, "SURFACE WARNING", func() error {
-				return c.fetchSingleSurfaceDieoff(validModels, sfcDates, colorMap, regLabel, v.MATSLabel, outPath)
+			if err := c.fetchChartWithModels(ctx, fn, outPath, "SURFACE WARNING", validModels, func(active []Model, targetPath string) error {
+				return c.fetchSingleSurfaceDieoff(active, sfcDates, colorMap, regLabel, v.MATSLabel, targetPath)
 			}); err != nil {
 				return err
 			}
@@ -123,7 +129,7 @@ func (c *Client) fetchSingleSurfaceDieoff(
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
 			SetParamJS("truth", "METAR"),
-			SetParamJS("curve-dates", sfcDates),
+			SetDateRangeJS("curve-dates", sfcDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -146,7 +152,7 @@ func (c *Client) fetchSingleSurfaceDieoff(
 			SetParamJS("variable", varLabel),
 			SetParamJS("dieoff-type", "Dieoff"),
 			SetParamJS("truth", "METAR"),
-			SetParamJS("curve-dates", sfcDates),
+			SetDateRangeJS("curve-dates", sfcDates),
 		}, "\n")
 
 		if err := chromedp.Do(tabCtx,
@@ -160,7 +166,7 @@ func (c *Client) fetchSingleSurfaceDieoff(
 	}
 
 	// 4. Plot, wait for rendering, and export styled chart
-	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857)
+	return c.plotAndExportStyledChart(tabCtx, outPath, colorMap, models, 1761, 857, true)
 }
 
 func isFileValid(path string) bool {
